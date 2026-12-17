@@ -1,6 +1,55 @@
 import pandas as pd
 import numpy as np
 
+def compute_atr(bars: pd.DataFrame, window: int = 14) -> dict[str, float]:
+    """Computes latest Average True Range (ATR) per symbol from OHLC bars."""
+    if not {"high", "low", "close"}.issubset(bars.columns):
+        return {}
+    bars = bars.sort_index()
+    high = bars["high"].unstack(level=0)
+    low = bars["low"].unstack(level=0)
+    close = bars["close"].unstack(level=0)
+    prev_close = close.shift(1)
+
+    # Elementwise max across the three True Range components
+    tr = (high - low).combine((high - prev_close).abs(), np.fmax).combine(
+        (low - prev_close).abs(), np.fmax
+    )
+    atr = tr.ewm(alpha=1.0 / window, min_periods=min(window, 5), adjust=False).mean()
+    latest = atr.iloc[-1].dropna()
+    return {sym: float(val) for sym, val in latest.items() if val > 0}
+
+
+def compute_bracket_levels(
+    entry_price: float,
+    atr: float | None = None,
+    fallback_sl_pct: float = 0.02,
+    fallback_tp_pct: float = 0.04,
+    sl_atr_mult: float = 2.0,
+    tp_atr_mult: float = 3.5,
+    min_sl_pct: float = 0.015,
+    max_sl_pct: float = 0.045,
+    min_tp_pct: float = 0.03,
+    max_tp_pct: float = 0.10,
+) -> tuple[float, float]:
+    """
+    Returns (stop_price, limit_price) for a long bracket order.
+    Uses volatility-scaled ATR multiples when ATR is available, clamped to safe bounds
+    so noisy names (TSLA/TQQQ) aren't stopped out by normal noise while calm ETFs
+    (GLD/TLT/SPY) maintain tight risk control.
+    """
+    if atr is not None and atr > 0 and entry_price > 0:
+        sl_pct = max(min_sl_pct, min(max_sl_pct, (atr * sl_atr_mult) / entry_price))
+        tp_pct = max(min_tp_pct, min(max_tp_pct, (atr * tp_atr_mult) / entry_price))
+    else:
+        sl_pct = fallback_sl_pct
+        tp_pct = fallback_tp_pct
+
+    stop_price = round(entry_price * (1.0 - sl_pct), 2)
+    limit_price = round(entry_price * (1.0 + tp_pct), 2)
+    return stop_price, limit_price
+
+
 def compute_volatility(bars: pd.DataFrame, window: int = 20, timeframe: str = "1d") -> pd.DataFrame:
     """
     Computes annualized realized volatility.

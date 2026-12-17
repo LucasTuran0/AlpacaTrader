@@ -32,10 +32,10 @@ class AlpacaStreamingService:
         self._stopping = False
 
         self.last_prices = {s: 0.0 for s in self.symbols}
-        self.threshold = 0.001
-        self.heartbeat_sec = 30
+        self.threshold = 0.005       # 0.5% price move triggers an immediate scan
+        self.heartbeat_sec = 300     # 5-minute scan cadence (prevents 30s whipsaw churn)
         self.closed_sleep_sec = 60
-        self.min_cooldown_sec = 10
+        self.min_cooldown_sec = 120  # At least 2 minutes between cycles
         self.global_last_trigger = 0.0
 
         self._data_client = StockHistoricalDataClient(self._api_key, self._secret_key)

@@ -42,6 +42,33 @@ class TestComputeSignal:
         assert signals.xs("AAPL", level=0)["signal"].iloc[-1] == 1.0
         assert signals.xs("TSLA", level=0)["signal"].iloc[-1] == 0.0
 
+    def test_rsi_overbought_filter_blocks_parabolic_run(self):
+        # Monotonically rising prices push RSI -> 100, which should be filtered out when rsi_max=72
+        prices = list(range(100, 200))
+        bars = _make_bars({"AAPL": prices})
+        signals = compute_signal(bars, fast_window=5, slow_window=20, threshold=0.0, use_ema=True, rsi_max=72.0)
+        assert signals.xs("AAPL", level=0)["signal"].iloc[-1] == 0.0
+        assert signals.xs("AAPL", level=0)["trend"].iloc[-1] == 1.0
+
+    def test_positive_slope_filter_rejects_dead_cat_bounce(self):
+        # Sharp downtrend followed by tiny bounce: slow EMA still falling
+        prices = [200.0 - i * 1.5 for i in range(60)] + [112.0, 114.0, 116.0, 118.0, 120.0]
+        bars = _make_bars({"AAPL": prices})
+        signals = compute_signal(
+            bars, fast_window=3, slow_window=20, threshold=0.0, use_ema=True, require_positive_slope=True
+        )
+        assert signals.xs("AAPL", level=0)["signal"].iloc[-1] == 0.0
+
+    def test_relative_volume_filter_blocks_low_volume_breakout(self):
+        prices = [100.0] * 30 + [100.0 + i * 0.5 for i in range(1, 31)]
+        bars = _make_bars({"AAPL": prices})
+        # Collapse the last bar's volume well below the 20-bar average
+        bars.iloc[-1, bars.columns.get_loc("volume")] = 10
+        signals = compute_signal(
+            bars, fast_window=5, slow_window=20, threshold=0.001, use_ema=True, min_rel_volume=1.1
+        )
+        assert signals.xs("AAPL", level=0)["signal"].iloc[-1] == 0.0
+
 
 class TestComputeVolatility:
     def test_constant_prices_zero_vol(self):

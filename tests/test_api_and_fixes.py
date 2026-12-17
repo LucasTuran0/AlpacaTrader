@@ -306,3 +306,80 @@ class TestGraphAndMetricsFixes:
 
         metrics = MetricsService(db_session).get_metrics()
         assert metrics["total_runs"] == 1
+
+    @pytest.mark.asyncio
+    async def test_daily_loss_circuit_breaker_blocks_live_cycle(self, monkeypatch):
+        import pandas as pd
+
+        Session = _make_memory_session_factory()
+        monkeypatch.setattr(app_module, "SessionLocal", Session)
+        monkeypatch.setattr(app_module, "is_within_trading_hours", lambda now_ny=None: (True, None))
+
+        class _Provider:
+            def get_bars(self, symbols, lookback_days=5, timeframe=None):
+                return pd.DataFrame(
+                    [
+                        {
+                            "symbol": "NVDA",
+                            "timestamp": pd.Timestamp("2026-05-18T14:00:00Z"),
+                            "open": 100.0,
+                            "high": 101.0,
+                            "low": 99.0,
+                            "close": 100.0,
+                            "volume": 1000,
+                        }
+                    ]
+                ).set_index(["symbol", "timestamp"])
+
+            def get_latest_trades(self, symbols):
+                return {"NVDA": SimpleNamespace(price=100.0)}
+
+        class _Trading:
+            def get_account(self):
+                # Down -4% intraday (exceeds default -2.5% circuit breaker)
+                return SimpleNamespace(
+                    cash=96000.0,
+                    equity=96000.0,
+                    last_equity=100000.0,
+                    non_marginable_buying_power=96000.0,
+                )
+
+            def get_all_positions(self):
+                return []
+
+        monkeypatch.setattr(app_module, "market_provider", _Provider())
+        monkeypatch.setattr(app_module, "trading_client", _Trading())
+
+        res = await app_module.execute_bot_cycle(dry_run=False)
+        assert res["status"] == "daily_loss_limit"
+
+    def test_reset_history_endpoint_requires_auth_and_rebaselines(self, monkeypatch):
+        monkeypatch.setenv("API_AUTH_TOKEN", "reset-secret")
+        Session = _make_memory_session_factory()
+        monkeypatch.setattr(app_module, "SessionLocal", Session)
+        monkeypatch.setattr(
+            app_module,
+            "trading_client",
+            SimpleNamespace(get_account=lambda: SimpleNamespace(equity="100000.0")),
+        )
+
+        db = Session()
+        db.add(Decision(run_id="old-1", params_used={}, signals={}, targets={}, reasoning="old"))
+        db.commit()
+        db.close()
+
+        client = TestClient(app_module.app)
+        assert client.post("/bot/reset_history").status_code == 401
+
+        resp = client.post(
+            "/bot/reset_history",
+            headers={"Authorization": "Bearer reset-secret"},
+        )
+        assert resp.status_code == 200
+        assert resp.json() == {"status": "reset", "baseline_equity": 100000.0}
+
+        metrics = client.get("/bot/metrics").json()
+        assert metrics["total_runs"] == 0
+        assert metrics["current_equity"] == 100000.0
+        assert metrics["max_drawdown_pct"] == 0.0
+        assert len(metrics["history"]) == 1

@@ -6,11 +6,16 @@ def calculate_orders(
     target_values: Dict[str, float], 
     current_prices: Dict[str, float],
     only_allow_symbols: list[str] = None,
-    max_positions: int = 6
+    max_positions: int = 6,
+    rebalance_band_pct: float = 0.0,
+    min_notional: float = 0.0,
+    preserve_symbols: set[str] | None = None,
 ) -> List[Dict[str, Any]]:
     """
     Generates orders to move from current positions to target values.
-    Enforces a maximum number of concurrent managed positions.
+    Enforces a maximum number of concurrent managed positions, optional
+    rebalance drift deadband, minimum order notional, and hysteresis hold set
+    to prevent whipsaw churn.
     """
     new_buy_orders = []
     topup_buy_orders = []
@@ -19,6 +24,7 @@ def calculate_orders(
 
     current_qtys = {p['symbol']: float(p['qty']) for p in current_positions}
     allowed_set = set(only_allow_symbols) if only_allow_symbols is not None else None
+    preserve = preserve_symbols or set()
 
     all_symbols = set(current_qtys.keys()) | set(target_values.keys())
     if allowed_set is not None:
@@ -32,6 +38,19 @@ def calculate_orders(
         if not price or price <= 0:
             continue
 
+        # Hysteresis: if already holding this symbol and its trend is neutral (not bearish),
+        # keep the existing position and let its bracket TP/SL manage the exit.
+        if curr_qty > 0 and symbol in preserve and target_val == 0.0:
+            continue
+
+        # Rebalance deadband: when already holding and still bullish, ignore minor
+        # sizing jitters so we don't cancel bracket orders for small share tweaks.
+        if curr_qty > 0 and target_val > 0.0 and rebalance_band_pct > 0.0:
+            curr_val = curr_qty * price
+            drift_pct = abs(target_val - curr_val) / max(curr_val, 1e-9)
+            if drift_pct < rebalance_band_pct:
+                continue
+
         target_qty = floor(target_val / price)
         diff_qty = target_qty - curr_qty
 
@@ -39,11 +58,16 @@ def calculate_orders(
             continue
 
         side = "buy" if diff_qty > 0 else "sell"
-        if side == "sell" and target_qty == 0 and curr_qty > 0:
+        is_full_exit = side == "sell" and target_qty == 0 and curr_qty > 0
+        if is_full_exit:
             full_exit_symbols.add(symbol)
             abs_qty = curr_qty if curr_qty != int(curr_qty) else int(curr_qty)
         else:
             abs_qty = int(abs(diff_qty))
+
+        # Skip tiny nuisance orders (always allow full exits)
+        if not is_full_exit and min_notional > 0.0 and (abs_qty * price) < min_notional:
+            continue
 
         if abs_qty > 0:
             order = {

@@ -6,12 +6,12 @@ class EpsilonGreedyBandit:
     def __init__(self, db: Session, epsilon: float = 0.2):
         self.db = db
         self.epsilon = epsilon
-        # Default arms as a fallback
+        # Default arms tuned for 5-minute intraday momentum (lower churn than 1m scalping)
         self.arms = [
-            {"fast": 15, "slow": 40, "vol_target": 0.5},   # Very Fast (Scalping 15m/40m)
-            {"fast": 30, "slow": 70, "vol_target": 0.4},  # Fast (Intraday 30m/70m)
-            {"fast": 50, "slow": 150, "vol_target": 0.3}, # Medium (Active 50m/150m)
-            {"fast": 100, "slow": 300, "vol_target": 0.15}, # Slow (Swing 100m/300m)
+            {"fast": 12, "slow": 36, "vol_target": 0.20, "threshold": 0.0025},  # 1h / 3h EMA momentum
+            {"fast": 20, "slow": 60, "vol_target": 0.15, "threshold": 0.0030},  # Standard swing-intraday
+            {"fast": 30, "slow": 90, "vol_target": 0.15, "threshold": 0.0035},  # Patient trend-following
+            {"fast": 10, "slow": 30, "vol_target": 0.25, "threshold": 0.0020},  # Active momentum
         ]
         self._load_arms_from_db()
 
@@ -79,6 +79,8 @@ class EpsilonGreedyBandit:
 
     def update_arm(self, params: dict, reward: float):
         """Updates the running stats for the chosen arm."""
+        if params not in self.arms:
+            self.arms.append(params)
         key = self._get_arm_key(params)
         
         state = self.db.query(BanditState).filter(BanditState.param_key == key).first()

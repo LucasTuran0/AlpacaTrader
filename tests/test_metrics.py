@@ -44,3 +44,21 @@ class TestDrawdownCalculation:
         assert metrics["current_equity"] == 0.0
         assert metrics["max_drawdown_pct"] == 0.0
         assert metrics["history"] == []
+
+    def test_get_metrics_downsamples_large_history(self, db_session):
+        from datetime import datetime, timedelta, timezone
+
+        base = datetime(2026, 5, 1, 14, 0, tzinfo=timezone.utc)
+        for i in range(400):
+            eq = 100_000.0 - (10_000.0 if i == 200 else 0.0) + i
+            db_session.add(
+                DailyEquity(date=base + timedelta(minutes=i), equity=eq, drawdown_pct=0.0, source="live")
+            )
+        db_session.commit()
+
+        metrics = MetricsService(db_session).get_metrics(max_points=50)
+        assert len(metrics["history"]) <= 50
+        assert metrics["history"][0]["equity"] == 100_000.0
+        assert metrics["history"][-1]["equity"] == 100_399.0
+        assert metrics["current_equity"] == 100_399.0
+        assert metrics["max_drawdown_pct"] >= 9.9  # Exact drawdown preserved despite downsampling

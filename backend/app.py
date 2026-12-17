@@ -33,13 +33,13 @@ from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
 
 from backend.market_data import MarketDataProvider
 from backend.strategy.ts_mom import compute_signal
-from backend.strategy.risk import compute_volatility, size_position
+from backend.strategy.risk import compute_volatility, compute_atr, compute_bracket_levels, size_position
 from backend.config import TRADED_SYMBOLS
 from backend.services.execution import calculate_orders
 from backend.services.logging import LoggingService
 from backend.services.metrics import MetricsService
 from backend.db import Base, engine, SessionLocal
-from backend.models import Decision, Order
+from backend.models import Decision, Order, DailyEquity, BanditState
 from backend.learning import EpsilonGreedyBandit
 from backend.backtest import run_backtest
 from backend.services.streaming import AlpacaStreamingService
@@ -111,6 +111,7 @@ market_provider = MarketDataProvider()
 # --- Runtime Overrides & Concurrency ---
 risk_override: str | None = None  # None = use auto-detection, or "SAFE"/"SHIELD_ACTIVE"/"CRISIS"
 bandit_epsilon_override: float | None = None  # None = default 0.0 (exploit best arm)
+MAX_DAILY_LOSS_PCT = float(os.getenv("MAX_DAILY_LOSS_PCT", "0.025"))  # 2.5% intraday circuit breaker
 _cycle_lock = asyncio.Lock()
 
 
@@ -408,9 +409,9 @@ async def execute_bot_cycle(dry_run: bool = False):
                     return {"run_id": run_id, "status": "market_closed", "reason": block_reason}
 
             symbols = TRADED_SYMBOLS
-            # Switch to 1-Minute bars + Live Injection for "Sliding Window" logic
-            tf = TimeFrame(1, TimeFrameUnit.Minute)
-            bars = await asyncio.to_thread(market_provider.get_bars, symbols, 2, tf)
+            # Use 5-Minute bars + Live Injection to filter out 1-minute noise whipsaw
+            tf = TimeFrame(5, TimeFrameUnit.Minute)
+            bars = await asyncio.to_thread(market_provider.get_bars, symbols, 5, tf)
 
             # --- LIVE DATA INJECTION ---
             # Get the absolute latest trades to append as the "current partial bar"
@@ -470,6 +471,22 @@ async def execute_bot_cycle(dry_run: bool = False):
             # Still track total equity for metrics/agent context
             equity = float(acct.equity)
 
+            # Daily Loss Circuit Breaker: halt new live entries if intraday drawdown exceeds limit
+            raw_last_equity = getattr(acct, "last_equity", None)
+            if not dry_run and raw_last_equity is not None:
+                last_equity = float(raw_last_equity)
+                if last_equity > 0:
+                    daily_change_pct = (equity - last_equity) / last_equity
+                    if daily_change_pct <= -MAX_DAILY_LOSS_PCT:
+                        reason = (
+                            f"Daily loss limit reached ({daily_change_pct:.2%} <= "
+                            f"-{MAX_DAILY_LOSS_PCT:.1%}). Blocking new entries until next session."
+                        )
+                        logger.warning(reason)
+                        LoggingService(db).log_decision(run_id, {}, {}, {}, [], reasoning=reason)
+                        MetricsService(db).record_daily_equity(equity)
+                        return {"run_id": run_id, "status": "daily_loss_limit", "reason": reason}
+
             latest_prices = bars['close'].groupby(level=0).last().to_dict()
 
             logging_svc = LoggingService(db)
@@ -506,14 +523,41 @@ async def execute_bot_cycle(dry_run: bool = False):
                 bars,
                 fast_window=params_used['fast'],
                 slow_window=params_used['slow'],
-                threshold=params_used.get('threshold', 0.0005)
+                threshold=params_used.get('threshold', 0.0025),
+                use_ema=True,
+                rsi_max=72.0,
+                min_rel_volume=1.1,
+                require_positive_slope=True,
             )
-            current_vol = compute_volatility(bars, timeframe="1m")
-            targets = size_position(signals, current_vol, account_value=strategy_budget, vol_target=params_used['vol_target'], vix_value=vix_val)
+            current_vol = compute_volatility(bars, timeframe="5m")
+            targets = size_position(
+                signals,
+                current_vol,
+                account_value=strategy_budget,
+                vol_target=params_used['vol_target'],
+                max_position_weight=0.25,
+                vix_value=vix_val,
+            )
 
-            orders_to_place = calculate_orders(current_positions, targets, latest_prices, only_allow_symbols=symbols)
+            # Hysteresis: keep existing bracketed positions when trend is merely neutral (0.0)
+            # and only actively exit on a confirmed bearish reversal (< 0.0).
+            latest_signal_rows = signals.groupby(level=0).last()
+            signals_dict = latest_signal_rows['signal'].to_dict()
+            preserve_symbols = set()
+            if 'trend' in latest_signal_rows.columns:
+                preserve_symbols = {
+                    sym for sym, row in latest_signal_rows.iterrows() if row['trend'] >= 0.0
+                }
 
-            signals_dict = signals.groupby(level=0).last()['signal'].to_dict()
+            orders_to_place = calculate_orders(
+                current_positions,
+                targets,
+                latest_prices,
+                only_allow_symbols=symbols,
+                rebalance_band_pct=0.15,
+                min_notional=250.0,
+                preserve_symbols=preserve_symbols,
+            )
 
             logging_svc.log_decision(run_id, params_used, signals_dict, targets, orders_to_place, reasoning=analysis_text)
             metrics_svc.record_daily_equity(equity)
@@ -521,21 +565,26 @@ async def execute_bot_cycle(dry_run: bool = False):
             executed_ids = []
             if not dry_run:
                 sl_pct = params_used.get('sl_pct', 0.02)
-                tp_pct = params_used.get('tp_pct', 0.05)
+                tp_pct = params_used.get('tp_pct', 0.04)
+                atr_map = compute_atr(bars, window=14)
 
                 for order in orders_to_place:
                     symbol = order["symbol"]
                     curr_price = latest_prices.get(symbol, 0.0)
 
-                    # Calculate Bracket Prices
+                    # Calculate Volatility-Adaptive ATR Bracket Prices
                     if order["side"] == "buy":
                         if not curr_price or curr_price <= 0:
                             logger.error(f"Skipping buy for {symbol}: invalid latest price ({curr_price})")
                             logging_svc.update_order_status(run_id, symbol, "failed")
                             continue
 
-                        stop_price = round(curr_price * (1 - sl_pct), 2)
-                        limit_price = round(curr_price * (1 + tp_pct), 2)
+                        stop_price, limit_price = compute_bracket_levels(
+                            curr_price,
+                            atr=atr_map.get(symbol),
+                            fallback_sl_pct=sl_pct,
+                            fallback_tp_pct=tp_pct,
+                        )
 
                         req = MarketOrderRequest(
                             symbol=symbol,
@@ -764,6 +813,27 @@ def force_liquidation_endpoint():
     logger.info("MANUAL FORCE LIQUIDATION TRIGGERED")
     liquidate_all_positions()
     return {"status": "liquidation_triggered"}
+
+@app.post("/bot/reset_history", dependencies=[Depends(require_auth)])
+def reset_history_endpoint():
+    """Admin-only reset of stored metrics, decisions, orders, and bandit state.
+    Useful after resetting the Alpaca paper account to start with a clean equity curve.
+    """
+    db = SessionLocal()
+    try:
+        db.query(DailyEquity).delete()
+        db.query(Order).delete()
+        db.query(Decision).delete()
+        db.query(BanditState).delete()
+        db.commit()
+
+        acct = trading_client.get_account()
+        equity = float(acct.equity)
+        MetricsService(db).record_daily_equity(equity)
+        logger.info(f"Database history reset. Baseline equity recorded: ${equity:,.2f}")
+        return {"status": "reset", "baseline_equity": equity}
+    finally:
+        db.close()
 
 class MarketOrderIn(BaseModel):
     symbol: str = Field(min_length=1, max_length=16)

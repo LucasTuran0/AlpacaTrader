@@ -1,18 +1,16 @@
 # backend/config.py
 import os
 
-# Diversified momentum universe: core tech + sectors + hedges + high-vol
+# Diversified liquid momentum universe: broad indices + mega-cap leaders + sectors + hedges
 TRADED_SYMBOLS = [
-    # High-momentum tech
-    "NVDA", "TSLA", "META", "AAPL", "MSFT", "AMZN",
-    # Leveraged tech / broad indices
-    "TQQQ", "SPY", "IWM",
-    # Uncorrelated sectors
-    "XLE", "XLF",
-    # Risk-off hedges (trend up when tech trends down)
+    # Broad indices
+    "SPY", "QQQ", "IWM",
+    # Mega-cap leaders
+    "NVDA", "AAPL", "MSFT", "AMZN", "META", "AMD",
+    # Uncorrelated sectors (energy, financials, healthcare, industrials)
+    "XLE", "XLF", "XLV", "XLI",
+    # Risk-off hedges (trend up when equities pull back)
     "GLD", "TLT",
-    # High-volatility momentum
-    "AMD", "COIN",
 ]
 
 # Strategy default parameters (Pivoting to Aggressive)

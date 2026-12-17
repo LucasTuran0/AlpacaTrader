@@ -27,15 +27,20 @@ Frontend (React + Vite)         Backend (FastAPI)              External
 
 ## Key Features
 
-- **Live Market Data & Order Streaming**: The backend polls Alpaca's REST latest-trade endpoint (default `iex` feed, avoiding WebSocket connection-limit errors) during regular market hours (Mon–Fri 09:30–15:40 ET) and maintains a `TradingStream` WebSocket for real-time order fill updates with exponential backoff reconnect. The dashboard uses a separate **FastAPI** WebSocket at `/ws/logs` to tail logs.
+- **Live Market Data & Order Streaming**: The backend polls Alpaca's REST latest-trade endpoint (default `iex` feed, avoiding WebSocket connection-limit errors) on a **5-minute cadence** (with 0.5% move triggers and a 2-minute cooldown) during regular market hours (**Mon–Fri 09:30–15:40 ET**), and maintains a `TradingStream` WebSocket for real-time order fill updates with exponential backoff reconnect. The dashboard uses a separate **FastAPI** WebSocket at `/ws/logs` to tail logs.
+- **Confirmed EMA Momentum Strategy (5-Minute Bars)**: Evaluates 5-minute EMA crossovers with a multi-filter entry gate to reduce intraday whipsaw:
+  - **Trend-slope filter**: Requires the slow EMA itself to be rising (avoids dead-cat bounces).
+  - **RSI overbought filter**: Blocks new long entries above RSI 72 to avoid chasing parabolic tops.
+  - **Relative volume confirmation**: Requires breakouts to carry at least `1.1×` 20-bar average volume.
+- **Anti-Churn Execution Guards**: Uses **hysteresis** (holds existing bracketed positions through neutral consolidation and only actively exits on confirmed bearish reversals), a **15% rebalance drift deadband** (ignores minor volatility sizing jitters), and a **\$250 minimum order notional** so bracket orders aren't repeatedly canceled for tiny share tweaks.
+- **ATR-Adaptive Bracket Orders**: Every entry uses bracket orders with take-profit (`3.5× ATR`, clamped to 3–10%) and stop-loss (`2.0× ATR`, clamped to 1.5–4.5%) legs scaled to each symbol's realized Average True Range.
+- **Portfolio Risk Guardrails**:
+  - **Daily loss circuit breaker**: Automatically halts new entries if intraday drawdown exceeds `MAX_DAILY_LOSS_PCT` (default `-2.5%`).
+  - **Position caps**: Max `25%` weight per symbol, `95%` gross leverage cap, and configurable max concurrent positions (default 6).
+  - **EOD liquidation**: Background scheduler closes all positions at 3:53 PM ET to avoid overnight exposure.
 - **Adaptive Parameters**: A multi-armed bandit stores per-arm stats and updates them from **realized** trade returns (fractional PnL) when exits fill. By default, live trading uses `epsilon = 0.0` (exploiting the best historical arm via `get_best_arm`). If you set `/bot/bandit_epsilon` above `0.0`, live trading switches to epsilon-greedy exploration (`choose_arm`).
-- **Public Read-Only Demo + Admin Auth**: Set `API_AUTH_TOKEN` in production to keep the dashboard publicly viewable (equity, charts, trade history, risk status, live logs) while locking all mutating `POST` actions behind a bearer token and an inline **Admin Unlock** button in the Controls card. When unset locally, all controls are unlocked by default.
-- **VIX regimes (Sentinel)**: Live VIX is fetched via Yahoo Finance (cached briefly). `SentinelShield` maps VIX to **SAFE** (VIX < 20), **SHIELD_ACTIVE** (20 ≤ VIX < 30), or **CRISIS** (VIX ≥ 30). **CRISIS** blocks new entries in the LangGraph strategy node. The `/bot/risk_status` endpoint reports trading blocked for **CRISIS** (or manual override to that mode) and outside regular entry hours (**Mon–Fri 09:30–15:40 ET**).
-- **VIX-aware position sizing**: Independently of the named regime, `size_position` scales the vol target down when **VIX > 25** (defensive) or **> 35** (much smaller targets). Regime labels and these sizing cutoffs are related but use **different thresholds**; see `backend/agency/sentinel.py` and `backend/strategy/risk.py`.
-- **AI Sentiment Analysis**: LLM-powered news headline analysis (cached for 5 minutes or until VIX shifts) to detect extreme bearish sentiment and block entries unless overridden to `SAFE`.
-- **Bracket Orders**: Every entry uses bracket orders with take-profit and stop-loss legs for automated risk management.
-- **EOD Liquidation**: Background scheduler closes all positions at 3:53 PM ET to avoid overnight exposure.
-- **Position Limits**: Configurable maximum concurrent managed positions (default 6) to prevent overexposure.
+- **Public Read-Only Demo + Admin Auth**: Set `API_AUTH_TOKEN` in production to keep the dashboard publicly viewable (equity, downsampled equity curve, trade history, risk status, live logs) while locking all mutating `POST` actions behind a bearer token and an inline **Admin Unlock** button in the Controls card. When unset locally, all controls are unlocked by default.
+- **VIX Regimes (Sentinel) & AI Sentiment**: Live VIX is fetched via Yahoo Finance (cached 5 min). `SentinelShield` maps VIX to **SAFE** (VIX < 20), **SHIELD_ACTIVE** (20 ≤ VIX < 30), or **CRISIS** (VIX ≥ 30, blocks new entries). Independently, `size_position` scales target volatility down when **VIX > 25** (0.5×) or **> 35** (0.1×). Cached Gemini headline sentiment analysis blocks entries on extreme bearish news unless overridden to `SAFE`.
 - **Backtesting Suite**: Walk-forward validation, blind out-of-sample testing, Monte Carlo robustness analysis, and flash crash stress testing.
 
 ## Setup
@@ -130,9 +135,10 @@ This starts both the backend (port 8000) and frontend (port 3000).
 | GET | `/bot/logs` | Recent decision logs |
 | GET | `/bot/trade_history` | Recent filled trade history with run metadata |
 | POST | `/bot/feedback` | Manual reward feedback for a decision |
-| POST | `/bot/force_liquidate` | Cancel open orders and close all managed positions |
+| POST | `/bot/force_liquidate` | Cancel open orders and close all managed positions (admin) |
+| POST | `/bot/reset_history` | Clear stored DB history and re-baseline live equity (admin) |
 | WS | `/ws/logs` | Live log stream via WebSocket |
-| POST | `/orders/market` | Place a manual market order |
+| POST | `/orders/market` | Place a manual market order (admin) |
 
 ## Scripts
 

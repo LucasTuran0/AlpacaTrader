@@ -1,5 +1,5 @@
 import pandas as pd
-from backend.strategy.risk import size_position
+from backend.strategy.risk import size_position, compute_atr, compute_bracket_levels
 
 
 def _make_signal_vol(symbols, signal_vals, vol_vals):
@@ -56,3 +56,37 @@ class TestNormalization:
         sig, vol = _make_signal_vol(["AAPL"], [0.0], [0.20])
         targets = size_position(sig, vol, account_value=100_000, vol_target=0.10, vix_value=15.0)
         assert targets["AAPL"] == 0.0
+
+
+class TestATRBrackets:
+    def test_atr_scales_stops_by_volatility_and_clamps(self):
+        # Calm stock: ATR = $0.50 on $100 -> clamped to min_sl_pct=1.5%, min_tp_pct=3.0%
+        sl_calm, tp_calm = compute_bracket_levels(100.0, atr=0.50)
+        assert sl_calm == 98.5
+        assert tp_calm == 103.0
+
+        # Volatile stock: ATR = $2.00 on $100 -> sl=4.0%, tp=7.0%
+        sl_vol, tp_vol = compute_bracket_levels(100.0, atr=2.00)
+        assert sl_vol == 96.0
+        assert tp_vol == 107.0
+
+        # Extreme ATR clamped at max_sl_pct=4.5%, max_tp_pct=10.0%
+        sl_ext, tp_ext = compute_bracket_levels(100.0, atr=10.0)
+        assert sl_ext == 95.5
+        assert tp_ext == 110.0
+
+    def test_compute_atr_returns_positive_values(self):
+        rows = []
+        for i in range(25):
+            rows.append({
+                "symbol": "NVDA",
+                "timestamp": pd.Timestamp("2026-01-01") + pd.Timedelta(minutes=5 * i),
+                "open": 100.0 + i * 0.2,
+                "high": 101.5 + i * 0.2,
+                "low": 98.5 + i * 0.2,
+                "close": 100.5 + i * 0.2,
+                "volume": 1000,
+            })
+        bars = pd.DataFrame(rows).set_index(["symbol", "timestamp"])
+        atr = compute_atr(bars, window=14)
+        assert "NVDA" in atr and atr["NVDA"] > 2.0

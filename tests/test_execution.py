@@ -107,3 +107,27 @@ class TestCalculateOrders:
         orders = calculate_orders(positions, targets, prices, max_positions=2)
         buy_symbols = [o["symbol"] for o in orders if o["side"] == "buy"]
         assert buy_symbols == ["AAPL"]
+
+    def test_hysteresis_preserves_held_position_on_neutral_signal(self):
+        positions = [{"symbol": "AAPL", "qty": 20.0}]
+        targets = {"AAPL": 0.0}
+        prices = {"AAPL": 100.0}
+        # In neutral band -> preserve_symbols keeps existing bracketed position untouched
+        orders = calculate_orders(positions, targets, prices, preserve_symbols={"AAPL"})
+        assert orders == []
+        # Confirmed bearish reversal -> not in preserve_symbols -> exits cleanly
+        orders = calculate_orders(positions, targets, prices, preserve_symbols=set())
+        assert len(orders) == 1 and orders[0]["side"] == "sell" and orders[0]["qty"] == 20
+
+    def test_rebalance_deadband_and_min_notional_prevent_churn(self):
+        positions = [{"symbol": "AAPL", "qty": 50.0}]  # $5,000 held
+        prices = {"AAPL": 100.0}
+        # 5% drift ($5,250 target) is within 15% deadband -> no order
+        orders = calculate_orders(positions, {"AAPL": 5250.0}, prices, rebalance_band_pct=0.15)
+        assert orders == []
+        # 30% drift ($6,500 target) exceeds 15% deadband -> generates buy
+        orders = calculate_orders(positions, {"AAPL": 6500.0}, prices, rebalance_band_pct=0.15)
+        assert len(orders) == 1 and orders[0]["qty"] == 15
+        # Small new entry below $250 min_notional is skipped
+        orders = calculate_orders([], {"AAPL": 150.0}, prices, min_notional=250.0)
+        assert orders == []
