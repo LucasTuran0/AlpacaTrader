@@ -27,11 +27,11 @@ Frontend (React + Vite)         Backend (FastAPI)              External
 
 ## Key Features
 
-- **Live Market Data & Order Streaming**: The backend polls Alpaca's REST latest-trade endpoint (default `iex` feed, avoiding WebSocket connection-limit errors) on a **5-minute cadence** (with 0.5% move triggers and a 2-minute cooldown) during regular market hours (**Mon–Fri 09:30–15:40 ET**), and maintains a `TradingStream` WebSocket for real-time order fill updates with exponential backoff reconnect. The dashboard uses a separate **FastAPI** WebSocket at `/ws/logs` to tail logs.
+- **Live Market Data & Order Streaming**: The backend checks Alpaca's REST latest-trade endpoint (default `iex` feed, avoiding WebSocket connection-limit errors) every **30 seconds** for `≥ 0.5%` breakouts (with a 2-minute cooldown) and runs a routine scan every **5 minutes** during regular market hours (**Mon–Fri 09:30–15:40 ET**). It maintains a `TradingStream` WebSocket for real-time order fill updates with exponential backoff reconnect. The dashboard uses a separate **FastAPI** WebSocket at `/ws/logs` to tail logs.
 - **Confirmed EMA Momentum Strategy (5-Minute Bars)**: Evaluates 5-minute EMA crossovers with a multi-filter entry gate to reduce intraday whipsaw:
   - **Trend-slope filter**: Requires the slow EMA itself to be rising (avoids dead-cat bounces).
   - **RSI overbought filter**: Blocks new long entries above RSI 72 to avoid chasing parabolic tops.
-  - **Relative volume confirmation**: Requires breakouts to carry at least `1.1×` 20-bar average volume.
+  - **Relative volume confirmation**: Requires 3-bar smoothed volume to stay at least `0.75×` the 20-bar average (filtering out thin/illiquid bars without blocking mid-day trends on IEX).
 - **Anti-Churn Execution Guards**: Uses **hysteresis** (holds existing bracketed positions through neutral consolidation and only actively exits on confirmed bearish reversals), a **15% rebalance drift deadband** (ignores minor volatility sizing jitters), and a **\$250 minimum order notional** so bracket orders aren't repeatedly canceled for tiny share tweaks.
 - **ATR-Adaptive Bracket Orders**: Every entry uses bracket orders with take-profit (`3.5× ATR`, clamped to 3–10%) and stop-loss (`2.0× ATR`, clamped to 1.5–4.5%) legs scaled to each symbol's realized Average True Range.
 - **Portfolio Risk Guardrails**:

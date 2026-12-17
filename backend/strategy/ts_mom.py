@@ -66,13 +66,14 @@ def compute_signal(
         rsi_df = compute_rsi(closes, window=14)
         long_mask = long_mask & (rsi_df <= rsi_max).fillna(True)
 
-    # Optional filter 3: Require above-average volume confirmation on breakouts
+    # Optional filter 3: Require healthy smoothed volume (3-bar avg vs 20-bar avg)
+    # Smoothing over 3 bars avoids single-bar IEX volume noise during mid-day sessions.
     if min_rel_volume is not None and "volume" in bars.columns:
         volumes = bars["volume"].unstack(level=0)
-        avg_vol = volumes.rolling(window=20, min_periods=5).mean()
-        rel_vol = volumes / avg_vol.replace(0.0, np.nan)
-        # Allow live synthetic bars with volume == 0 to fall back to the previous bar's volume ratio
-        rel_vol = rel_vol.where(volumes > 0).ffill()
+        valid_vol = volumes.where(volumes > 0)
+        recent_vol = valid_vol.rolling(window=3, min_periods=1).mean()
+        avg_vol = valid_vol.rolling(window=20, min_periods=5).mean()
+        rel_vol = (recent_vol / avg_vol.replace(0.0, np.nan)).ffill()
         long_mask = long_mask & (rel_vol >= min_rel_volume).fillna(True)
 
     sig_df = long_mask.astype(float)

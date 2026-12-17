@@ -32,8 +32,9 @@ class AlpacaStreamingService:
         self._stopping = False
 
         self.last_prices = {s: 0.0 for s in self.symbols}
-        self.threshold = 0.005       # 0.5% price move triggers an immediate scan
-        self.heartbeat_sec = 300     # 5-minute scan cadence (prevents 30s whipsaw churn)
+        self.threshold = 0.005       # 0.5% cumulative move since last scan triggers early cycle
+        self.poll_sec = 30           # Check latest trade prices every 30s
+        self.heartbeat_sec = 300     # Routine full scan every 5 minutes when market is quiet
         self.closed_sleep_sec = 60
         self.min_cooldown_sec = 120  # At least 2 minutes between cycles
         self.global_last_trigger = 0.0
@@ -45,7 +46,7 @@ class AlpacaStreamingService:
     # ── REST-based market data polling ────────────────────────────────────────
 
     async def _run_data_polling(self):
-        """Poll latest trades via REST instead of WebSocket to avoid connection limits."""
+        """Poll latest trades via REST every poll_sec; trigger strategy on move >= threshold or heartbeat."""
         logger.info("Starting REST market-data polling loop...")
         backoff = 5
         while not self._stopping:
@@ -65,15 +66,17 @@ class AlpacaStreamingService:
                 now = asyncio.get_running_loop().time()
                 biggest_move = (None, 0.0, 0.0)  # (symbol, price, move_pct)
                 seeded_any = False
+                current_prices: dict[str, float] = {}
 
                 for symbol in self.symbols:
                     if symbol not in latest:
                         continue
                     price = float(latest[symbol].price)
+                    current_prices[symbol] = price
                     prev = self.last_prices.get(symbol, 0.0)
-                    self.last_prices[symbol] = price
 
                     if prev == 0.0:
+                        self.last_prices[symbol] = price
                         seeded_any = True
                         continue
 
@@ -86,20 +89,23 @@ class AlpacaStreamingService:
                 if biggest_move[0] is not None and biggest_move[2] >= self.threshold:
                     should_trigger = True
                     trigger_reason = (
-                        f"PREY DETECTED: {biggest_move[0]} @ {biggest_move[1]} "
-                        f"(Δ {biggest_move[2]:.4%})"
+                        f"BREAKOUT DETECTED: {biggest_move[0]} @ {biggest_move[1]} "
+                        f"(Δ {biggest_move[2]:.4%} since last scan)"
                     )
                 elif not seeded_any and (now - self.global_last_trigger) >= self.heartbeat_sec:
                     should_trigger = True
-                    trigger_reason = "HEARTBEAT: periodic market scan"
+                    trigger_reason = "HEARTBEAT: 5-minute periodic market scan"
 
                 if should_trigger and (now - self.global_last_trigger) >= self.min_cooldown_sec:
                     logger.info(trigger_reason)
+                    # Reset anchor prices to the current scan baseline
+                    for sym, p in current_prices.items():
+                        self.last_prices[sym] = p
                     self.global_last_trigger = now
                     await self.data_callback()
 
                 backoff = 5
-                await asyncio.sleep(self.heartbeat_sec)
+                await asyncio.sleep(self.poll_sec)
 
             except asyncio.CancelledError:
                 return

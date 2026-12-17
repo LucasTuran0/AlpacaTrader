@@ -62,10 +62,11 @@ class TestComputeSignal:
     def test_relative_volume_filter_blocks_low_volume_breakout(self):
         prices = [100.0] * 30 + [100.0 + i * 0.5 for i in range(1, 31)]
         bars = _make_bars({"AAPL": prices})
-        # Collapse the last bar's volume well below the 20-bar average
-        bars.iloc[-1, bars.columns.get_loc("volume")] = 10
+        # Collapse the last 3 bars' volume well below the 20-bar average
+        vol_col = bars.columns.get_loc("volume")
+        bars.iloc[-3:, vol_col] = 10
         signals = compute_signal(
-            bars, fast_window=5, slow_window=20, threshold=0.001, use_ema=True, min_rel_volume=1.1
+            bars, fast_window=5, slow_window=20, threshold=0.001, use_ema=True, min_rel_volume=0.75
         )
         assert signals.xs("AAPL", level=0)["signal"].iloc[-1] == 0.0
 

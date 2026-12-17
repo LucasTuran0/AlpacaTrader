@@ -526,7 +526,7 @@ async def execute_bot_cycle(dry_run: bool = False):
                 threshold=params_used.get('threshold', 0.0025),
                 use_ema=True,
                 rsi_max=72.0,
-                min_rel_volume=1.1,
+                min_rel_volume=0.75,
                 require_positive_slope=True,
             )
             current_vol = compute_volatility(bars, timeframe="5m")
