@@ -1,5 +1,7 @@
 # AlpacaTrader
 
+**Live Demo (Read-Only Paper Trading Dashboard):** https://frontend-production-82d8.up.railway.app
+
 An automated equities trading system built on the Alpaca API. Combines time-series momentum signals, volatility-aware position sizing, an epsilon-greedy multi-armed bandit for parameter optimization, and an AI agent layer powered by LangGraph and Google Gemini.
 
 ## Disclaimer
