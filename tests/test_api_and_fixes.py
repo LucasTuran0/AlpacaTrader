@@ -88,6 +88,9 @@ class TestMarketHoursAndValidation:
         # Pre-market (09:00 ET)
         ok, reason = app_module.is_within_trading_hours(ny.localize(datetime(2026, 5, 18, 9, 0)))
         assert not ok and "pre-market" in reason.lower()
+        # Opening settle window (09:35 ET — blocked until 09:40 ET)
+        ok, reason = app_module.is_within_trading_hours(ny.localize(datetime(2026, 5, 18, 9, 35)))
+        assert not ok and "09:40" in reason
         # Open market (10:15 ET)
         ok, reason = app_module.is_within_trading_hours(ny.localize(datetime(2026, 5, 18, 10, 15)))
         assert ok and reason is None
@@ -411,10 +414,10 @@ class TestHybridProfitTakingAndSmartEOD:
         monkeypatch.setattr(app_module, "trading_client", _Trading())
 
         positions = [
-            # Up +1.2% with old static stop -> should upgrade to 0.6% GTC trailing stop
-            SimpleNamespace(symbol="NVDA", qty="50", unrealized_plpc="0.012"),
-            # Up +1.5% but already has 0.6% trailing stop -> should NOT churn
-            SimpleNamespace(symbol="AAPL", qty="20", unrealized_plpc="0.015"),
+            # Up +0.85% (between 0.8% trail activate and 1.0% partial TP) -> pure 0.6% GTC trail
+            SimpleNamespace(symbol="NVDA", qty="50", unrealized_plpc="0.0085"),
+            # Up +0.90% but already has 0.6% trailing stop -> should NOT churn
+            SimpleNamespace(symbol="AAPL", qty="20", unrealized_plpc="0.009"),
             # Up only +0.3% (below 0.8% threshold) -> untouched
             SimpleNamespace(symbol="GLD", qty="30", unrealized_plpc="0.003"),
         ]
@@ -462,10 +465,10 @@ class TestHybridProfitTakingAndSmartEOD:
 
         class _Trading:
             def get_account(self):
-                # Up +1.2% intraday (>= +1.0% daily profit lock)
+                # Up +2.2% intraday (>= +2.0% daily profit lock)
                 return SimpleNamespace(
                     cash=50000.0,
-                    equity=101200.0,
+                    equity=102200.0,
                     last_equity=100000.0,
                     non_marginable_buying_power=50000.0,
                 )
@@ -584,5 +587,38 @@ class TestHybridProfitTakingAndSmartEOD:
             assert pytest.approx(decision.reward, rel=1e-4) == 0.02
             assert bandit_row is not None
             assert pytest.approx(bandit_row.avg_reward, rel=1e-4) == 0.02
+        finally:
+            db.close()
+
+    def test_partial_profit_scales_out_half_once_and_trails_rest(self, monkeypatch):
+        Session = _make_memory_session_factory()
+        submitted = []
+
+        class _Trading:
+            def get_orders(self, _req):
+                return []
+
+            def cancel_order_by_id(self, _oid):
+                return None
+
+            def submit_order(self, req):
+                submitted.append(req)
+                return SimpleNamespace(id=f"ord-{len(submitted)}")
+
+        monkeypatch.setattr(app_module, "trading_client", _Trading())
+
+        pos = [SimpleNamespace(symbol="NVDA", qty="50", unrealized_plpc="0.012")]
+        db = Session()
+        try:
+            # First call: sells 25 at market and trails remaining 25 at 0.6% GTC
+            upgraded = app_module.manage_winning_positions(pos, db)
+            assert upgraded == ["NVDA"]
+            assert len(submitted) == 2
+            assert submitted[0].qty == 25 and submitted[0].side.value == "sell"
+            assert submitted[1].qty == 25 and submitted[1].trail_percent == app_module.TRAILING_STOP_PCT
+
+            # Second call with remaining 25 shares: must NOT scale out a second time
+            submitted.clear()
+            assert app_module._has_taken_partial_profit(db, "NVDA") is True
         finally:
             db.close()

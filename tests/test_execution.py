@@ -1,4 +1,4 @@
-from backend.services.execution import calculate_orders
+from backend.services.execution import calculate_orders, select_top_candidates
 
 
 class TestCalculateOrders:
@@ -131,3 +131,16 @@ class TestCalculateOrders:
         # Small new entry below $250 min_notional is skipped
         orders = calculate_orders([], {"AAPL": 150.0}, prices, min_notional=250.0)
         assert orders == []
+
+    def test_strength_ranking_and_sector_cap(self):
+        sectors = {"AAPL": "tech", "MSFT": "tech", "META": "tech", "XLF": "financials"}
+        scores = {"AAPL": 0.9, "MSFT": 0.8, "META": 0.7, "XLF": 0.5}
+        selected = select_top_candidates(
+            held_symbols=set(),
+            scores=scores,
+            symbol_sectors=sectors,
+            max_positions=3,
+            max_per_sector=2,
+        )
+        # META blocked by max_per_sector=2 in tech; XLF gets the 3rd slot
+        assert selected == {"AAPL", "MSFT", "XLF"}

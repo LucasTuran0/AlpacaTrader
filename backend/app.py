@@ -38,12 +38,17 @@ from pydantic import BaseModel, Field, field_validator
 
 from backend.agency.executor import AgenticExecutor
 from backend.backtest import run_backtest
-from backend.config import TRADED_SYMBOLS
+from backend.config import (
+    DEFENSIVE_SYMBOLS,
+    MAX_POSITIONS_PER_SECTOR,
+    SYMBOL_SECTORS,
+    TRADED_SYMBOLS,
+)
 from backend.db import Base, SessionLocal, engine
 from backend.learning import EpsilonGreedyBandit
 from backend.market_data import MarketDataProvider
 from backend.models import BanditState, DailyEquity, Decision, Order
-from backend.services.execution import calculate_orders
+from backend.services.execution import calculate_orders, select_top_candidates
 from backend.services.logging import LoggingService
 from backend.services.metrics import MetricsService
 from backend.services.streaming import AlpacaStreamingService
@@ -53,7 +58,7 @@ from backend.strategy.risk import (
     compute_volatility,
     size_position,
 )
-from backend.strategy.ts_mom import compute_signal
+from backend.strategy.ts_mom import compute_signal, compute_strength_scores
 
 load_dotenv()
 
@@ -122,7 +127,8 @@ market_provider = MarketDataProvider()
 risk_override: str | None = None  # None = use auto-detection, or "SAFE"/"SHIELD_ACTIVE"/"CRISIS"
 bandit_epsilon_override: float | None = None  # None = default 0.0 (exploit best arm)
 MAX_DAILY_LOSS_PCT = float(os.getenv("MAX_DAILY_LOSS_PCT", "0.025"))  # -2.5% daily loss circuit breaker
-DAILY_PROFIT_TARGET_PCT = float(os.getenv("DAILY_PROFIT_TARGET_PCT", "0.01"))  # +1.0% daily profit lock
+DAILY_PROFIT_TARGET_PCT = float(os.getenv("DAILY_PROFIT_TARGET_PCT", "0.02"))  # +2.0% daily portfolio profit lock
+PARTIAL_TP_PCT = float(os.getenv("PARTIAL_TP_PCT", "0.01"))  # +1.0% gain triggers 50% partial profit scale-out
 TRAILING_ACTIVATE_PCT = float(os.getenv("TRAILING_ACTIVATE_PCT", "0.008"))  # +0.8% gain activates trailing stop
 TRAILING_STOP_PCT = float(os.getenv("TRAILING_STOP_PCT", "0.6"))  # 0.6% trailing stop for winning positions
 PROFIT_LOCK_TRAIL_PCT = float(os.getenv("PROFIT_LOCK_TRAIL_PCT", "0.3"))  # 0.3% tight trail when daily +1% hit
@@ -159,7 +165,9 @@ def require_auth(authorization: str | None = Header(default=None)) -> None:
 
 
 def is_within_trading_hours(now_ny: datetime | None = None) -> tuple[bool, str | None]:
-    """Return (allowed, reason) for regular US equities entry hours (Mon-Fri 09:30-15:40 ET)."""
+    """Return (allowed, reason) for regular US equities entry hours (Mon-Fri 09:40-15:40 ET).
+    Skips the first 10 minutes after the 09:30 open so opening-auction spreads settle.
+    """
     if now_ny is None:
         tz_ny = pytz.timezone("America/New_York")
         now_ny = datetime.now(tz_ny)
@@ -168,6 +176,8 @@ def is_within_trading_hours(now_ny: datetime | None = None) -> tuple[bool, str |
     hm = (now_ny.hour, now_ny.minute)
     if hm < (9, 30):
         return False, "Pre-market (opens 09:30 ET)"
+    if hm < (9, 40):
+        return False, "Opening settle window (entries start 09:40 ET)"
     if hm >= (15, 40):
         return False, "Time cutoff / after-hours (15:40 ET)"
     return True, None
@@ -427,14 +437,94 @@ def _ensure_trailing_stop(symbol: str, qty: float, trail_pct: float, db, run_pre
     return True
 
 
+def _has_taken_partial_profit(db, symbol: str) -> bool:
+    """Return True if a partial scale-out order already exists since the latest filled buy."""
+    last_buy = (
+        db.query(Order)
+        .filter(Order.symbol == symbol, Order.side == "buy", Order.status == "fill")
+        .order_by(Order.timestamp.desc())
+        .first()
+    )
+    q = db.query(Order).filter(
+        Order.symbol == symbol,
+        Order.side == "sell",
+        Order.run_id.like("partial_%"),
+    )
+    if last_buy and last_buy.timestamp is not None:
+        q = q.filter(Order.timestamp >= last_buy.timestamp)
+    return q.first() is not None
+
+
+def _take_partial_profit_and_trail(symbol: str, qty: float, trail_pct: float, db) -> bool:
+    """Sell 50% of a winning position to bank realized gains and put a GTC trailing stop on the rest."""
+    sell_qty = int(qty) // 2
+    rem_qty = qty - sell_qty
+    if sell_qty <= 0 or rem_qty <= 0:
+        return False
+
+    open_orders = trading_client.get_orders(
+        GetOrdersRequest(status=QueryOrderStatus.OPEN, symbols=[symbol])
+    )
+    for o in open_orders:
+        trading_client.cancel_order_by_id(o.id)
+    if open_orders:
+        time.sleep(0.2)
+
+    sell_tx = trading_client.submit_order(
+        MarketOrderRequest(
+            symbol=symbol,
+            qty=sell_qty,
+            side=OrderSide.SELL,
+            time_in_force=TimeInForce.DAY,
+        )
+    )
+    db.add(
+        Order(
+            run_id=f"partial_{uuid.uuid4().hex[:8]}",
+            symbol=symbol,
+            qty=float(sell_qty),
+            side="sell",
+            status="submitted",
+            alpaca_id=str(sell_tx.id),
+        )
+    )
+
+    trail_tx = trading_client.submit_order(
+        TrailingStopOrderRequest(
+            symbol=symbol,
+            qty=rem_qty,
+            side=OrderSide.SELL,
+            time_in_force=TimeInForce.GTC,
+            trail_percent=trail_pct,
+        )
+    )
+    db.add(
+        Order(
+            run_id=f"trail_{uuid.uuid4().hex[:8]}",
+            symbol=symbol,
+            qty=float(rem_qty),
+            side="sell",
+            status="submitted",
+            alpaca_id=str(trail_tx.id),
+        )
+    )
+    db.commit()
+    logger.info(
+        f" PARTIAL PROFIT TAKEN: {symbol} sold {sell_qty}, trailing remaining {rem_qty} @ {trail_pct}% (GTC)"
+    )
+    return True
+
+
 def manage_winning_positions(alpaca_positions, db, tight_trail_pct: float | None = None) -> list[str]:
     """
-    Ratchet stops on winning positions to GTC trailing stops so gains are locked in.
-    - Normal mode (tight_trail_pct=None): upgrades any managed long up >= TRAILING_ACTIVATE_PCT
-      to a TRAILING_STOP_PCT trailing stop.
+    Manage open winning positions:
+    - Normal mode (tight_trail_pct=None):
+      * Up >= PARTIAL_TP_PCT (+1.0%) with qty >= 2 and not yet scaled out: sell 50% to bank
+        realized cash and place a TRAILING_STOP_PCT GTC trailing stop on the remaining 50%.
+      * Up >= TRAILING_ACTIVATE_PCT (+0.8%): upgrade static stop to a TRAILING_STOP_PCT GTC trail.
     - Daily profit lock mode (tight_trail_pct set): upgrades any green managed long (> 0%)
       to the tighter trailing stop.
-    Returns list of symbols upgraded.
+    Returns list of symbols upgraded or scaled out.
     """
     upgraded: list[str] = []
     target_trail = tight_trail_pct if tight_trail_pct is not None else TRAILING_STOP_PCT
@@ -447,6 +537,22 @@ def manage_winning_positions(alpaca_positions, db, tight_trail_pct: float | None
         if qty <= 0:
             continue
         plpc = _position_plpc(p)
+
+        # Partial profit scale-out (50% at +1.0%) in normal mode
+        if (
+            tight_trail_pct is None
+            and plpc >= PARTIAL_TP_PCT
+            and int(qty) >= 2
+            and not _has_taken_partial_profit(db, p.symbol)
+        ):
+            try:
+                if _take_partial_profit_and_trail(p.symbol, qty, target_trail, db):
+                    upgraded.append(p.symbol)
+                    continue
+            except Exception as e:
+                db.rollback()
+                logger.warning(f"Failed partial profit scale-out on {p.symbol}: {e}")
+
         if plpc > min_gain if tight_trail_pct is not None else plpc >= min_gain:
             try:
                 if _ensure_trailing_stop(p.symbol, qty, target_trail, db):
@@ -752,10 +858,31 @@ async def execute_bot_cycle(dry_run: bool = False):
                 rsi_max=72.0,
                 min_rel_volume=0.75,
                 require_positive_slope=True,
+                market_regime_symbol="SPY",
+                defensive_symbols=DEFENSIVE_SYMBOLS,
             )
             current_vol = compute_volatility(bars, timeframe="5m")
+            strength_scores = compute_strength_scores(signals, current_vol)
+
+            # Pre-select top-ranked candidates (respecting 6-position & max-2-per-sector caps)
+            # before volatility sizing so capital isn't diluted across 20+ passing symbols.
+            held_managed = {
+                p["symbol"] for p in current_positions if p["symbol"] in symbols and p["qty"] > 0
+            }
+            active_candidates = select_top_candidates(
+                held_managed,
+                strength_scores,
+                symbol_sectors=SYMBOL_SECTORS,
+                max_positions=6,
+                max_per_sector=MAX_POSITIONS_PER_SECTOR,
+            )
+            sized_signals = signals.copy()
+            if active_candidates:
+                sym_idx = sized_signals.index.get_level_values(0)
+                sized_signals.loc[~sym_idx.isin(active_candidates), "signal"] = 0.0
+
             targets = size_position(
-                signals,
+                sized_signals,
                 current_vol,
                 account_value=strategy_budget,
                 vol_target=params_used['vol_target'],
@@ -785,6 +912,9 @@ async def execute_bot_cycle(dry_run: bool = False):
                 rebalance_band_pct=0.15,
                 min_notional=250.0,
                 preserve_symbols=preserve_symbols,
+                symbol_scores=strength_scores,
+                symbol_sectors=SYMBOL_SECTORS,
+                max_per_sector=MAX_POSITIONS_PER_SECTOR,
             )
 
             logging_svc.log_decision(run_id, params_used, signals_dict, targets, orders_to_place, reasoning=analysis_text)

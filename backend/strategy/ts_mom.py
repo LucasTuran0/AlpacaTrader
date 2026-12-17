@@ -25,14 +25,17 @@ def compute_signal(
     rsi_max: float | None = None,
     min_rel_volume: float | None = None,
     require_positive_slope: bool = False,
+    market_regime_symbol: str | None = None,
+    defensive_symbols: set[str] | None = None,
 ) -> pd.DataFrame:
     """
     Computes time-series momentum signals based on MA/EMA crossover with optional
-    confirmation filters to reduce intraday whipsaw.
+    confirmation filters and broad-market regime gating to reduce intraday whipsaw.
 
     Returns a MultiIndex (symbol, timestamp) DataFrame with:
       - ``signal``: 1.0 for confirmed long entry, 0.0 otherwise
       - ``trend``: +1.0 bullish, 0.0 neutral band, -1.0 bearish reversal (used for hysteresis)
+      - ``strength``: positive EMA spread (diff_pct) for confirmed longs, 0.0 otherwise
     """
     bars = bars.sort_index()
     closes = bars["close"].unstack(level=0)
@@ -76,10 +79,45 @@ def compute_signal(
         rel_vol = (recent_vol / avg_vol.replace(0.0, np.nan)).ffill()
         long_mask = long_mask & (rel_vol >= min_rel_volume).fillna(True)
 
+    # Optional filter 4: Broad-market regime gate (e.g., SPY above slow MA).
+    # When the broad market is trending down, block equity longs and only allow
+    # defensive/inverse hedges (GLD, TLT, SH) to open new positions.
+    if market_regime_symbol and market_regime_symbol in closes.columns:
+        defensive = defensive_symbols or set()
+        market_bullish = (closes[market_regime_symbol] >= slow_ma[market_regime_symbol]).fillna(True)
+        for col in long_mask.columns:
+            if col not in defensive:
+                long_mask[col] = long_mask[col] & market_bullish
+
     sig_df = long_mask.astype(float)
+    strength_df = diff_pct.where(long_mask, 0.0).clip(lower=0.0).fillna(0.0)
 
     signals = sig_df.stack().to_frame("signal")
     trends = trend_df.stack().to_frame("trend")
-    out = signals.join(trends)
+    strengths = strength_df.stack().to_frame("strength")
+    out = signals.join(trends).join(strengths)
     out = out.swaplevel(0, 1).sort_index()
     return out
+
+
+def compute_strength_scores(signals: pd.DataFrame, volatility: pd.DataFrame) -> dict[str, float]:
+    """
+    Computes latest risk-adjusted momentum score (ema_spread / realized_vol) per symbol
+    for cross-sectional ranking across a wide universe.
+    """
+    if "strength" not in signals.columns:
+        return {}
+    df = signals.join(volatility, how="inner")
+    if df.empty:
+        return {}
+    latest = df.groupby(level=0).last()
+    scores: dict[str, float] = {}
+    for sym, row in latest.iterrows():
+        sig = float(row.get("signal", 0.0))
+        strength = float(row.get("strength", 0.0))
+        vol = float(row.get("volatility", 0.0))
+        if sig > 0 and strength > 0 and vol > 0 and not np.isnan(vol):
+            scores[sym] = strength / vol
+        else:
+            scores[sym] = 0.0
+    return scores

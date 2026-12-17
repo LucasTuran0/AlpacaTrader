@@ -71,6 +71,25 @@ class TestComputeSignal:
         )
         assert signals.xs("AAPL", level=0)["signal"].iloc[-1] == 0.0
 
+    def test_spy_regime_gate_blocks_equities_but_allows_defensive_hedges(self):
+        # SPY steadily falling (bearish regime), while NVDA and SH are both rising
+        bars = _make_bars({
+            "SPY": [500.0 - i * 0.5 for i in range(60)],
+            "NVDA": [100.0 + i * 0.5 for i in range(60)],
+            "SH": [15.0 + i * 0.08 for i in range(60)],
+        })
+        signals = compute_signal(
+            bars,
+            fast_window=5,
+            slow_window=20,
+            threshold=0.001,
+            use_ema=True,
+            market_regime_symbol="SPY",
+            defensive_symbols={"GLD", "TLT", "SH"},
+        )
+        assert signals.xs("NVDA", level=0)["signal"].iloc[-1] == 0.0
+        assert signals.xs("SH", level=0)["signal"].iloc[-1] == 1.0
+
 
 class TestComputeVolatility:
     def test_constant_prices_zero_vol(self):
