@@ -20,6 +20,7 @@ from alpaca.trading.requests import (
     MarketOrderRequest,
     StopLossRequest,
     TakeProfitRequest,
+    TrailingStopOrderRequest,
 )
 from apscheduler.schedulers.background import BackgroundScheduler
 from dotenv import load_dotenv
@@ -120,7 +121,11 @@ market_provider = MarketDataProvider()
 # --- Runtime Overrides & Concurrency ---
 risk_override: str | None = None  # None = use auto-detection, or "SAFE"/"SHIELD_ACTIVE"/"CRISIS"
 bandit_epsilon_override: float | None = None  # None = default 0.0 (exploit best arm)
-MAX_DAILY_LOSS_PCT = float(os.getenv("MAX_DAILY_LOSS_PCT", "0.025"))  # 2.5% intraday circuit breaker
+MAX_DAILY_LOSS_PCT = float(os.getenv("MAX_DAILY_LOSS_PCT", "0.025"))  # -2.5% daily loss circuit breaker
+DAILY_PROFIT_TARGET_PCT = float(os.getenv("DAILY_PROFIT_TARGET_PCT", "0.01"))  # +1.0% daily profit lock
+TRAILING_ACTIVATE_PCT = float(os.getenv("TRAILING_ACTIVATE_PCT", "0.008"))  # +0.8% gain activates trailing stop
+TRAILING_STOP_PCT = float(os.getenv("TRAILING_STOP_PCT", "0.6"))  # 0.6% trailing stop for winning positions
+PROFIT_LOCK_TRAIL_PCT = float(os.getenv("PROFIT_LOCK_TRAIL_PCT", "0.3"))  # 0.3% tight trail when daily +1% hit
 _cycle_lock = asyncio.Lock()
 
 
@@ -222,10 +227,10 @@ async def lifespan(app: FastAPI):
     stream_task = asyncio.create_task(stream_svc.start())
     logger.info(" Real-Time 'Alpha-Stream' + 'Learning-Loop' Connected.")
 
-    # Start Scheduler for EOD Liquidation
-    scheduler.add_job(liquidate_all_positions, 'cron', day_of_week='mon-fri', hour=15, minute=53)
+    # Start Scheduler for Smart EOD Protocol (cut losers, keep winners with GTC trailing stops)
+    scheduler.add_job(eod_close_losers_keep_winners, 'cron', day_of_week='mon-fri', hour=15, minute=53)
     scheduler.start()
-    logger.info(" EOD Liquidation Scheduler Armed (15:53 ET)")
+    logger.info(" Smart EOD Protocol Armed (15:53 ET — cut losers, keep protected winners)")
 
     yield
 
@@ -267,6 +272,31 @@ async def handle_trade_update(data):
                         fill_price = float(raw_price)
                         db_order.entry_price = fill_price
                         logger.info(f" ORDER Filled: {symbol} ({db_order.side}) at {fill_price}")
+
+                        # If a standalone exit (trailing stop or EOD loser cut) filled,
+                        # compute realized PnL against the latest filled buy and update the bandit.
+                        if db_order.side == "sell":
+                            last_buy = (
+                                db.query(Order)
+                                .filter(
+                                    Order.symbol == symbol,
+                                    Order.side == "buy",
+                                    Order.status == "fill",
+                                    Order.entry_price.isnot(None),
+                                )
+                                .order_by(Order.timestamp.desc())
+                                .first()
+                            )
+                            if last_buy and last_buy.entry_price and last_buy.entry_price > 0:
+                                pnl_pct = (fill_price - last_buy.entry_price) / last_buy.entry_price
+                                decision = db.query(Decision).filter(Decision.run_id == last_buy.run_id).first()
+                                if decision and decision.params_used:
+                                    bandit = EpsilonGreedyBandit(db)
+                                    bandit.update_arm(decision.params_used, pnl_pct)
+                                    decision.reward = (decision.reward or 0.0) + pnl_pct
+                                    logger.info(
+                                        f" EXIT FILLED ({db_order.run_id}): {symbol} PnL: {pnl_pct:+.2%}. Bandit updated."
+                                    )
                 db.commit()
                 return
 
@@ -340,9 +370,168 @@ app.add_middleware(
 # --- Scheduler & Liquidation ---
 scheduler = BackgroundScheduler(timezone="America/New_York")
 
+def _position_plpc(p) -> float:
+    """Safely extract unrealized PnL percentage (decimal, e.g. 0.01 = +1%) from an Alpaca position."""
+    raw = getattr(p, "unrealized_plpc", None)
+    if raw is not None:
+        return float(raw)
+    try:
+        avg = float(p.avg_entry_price)
+        cur = float(p.current_price)
+        return (cur - avg) / avg if avg > 0 else 0.0
+    except (AttributeError, TypeError, ValueError):
+        return 0.0
+
+
+def _ensure_trailing_stop(symbol: str, qty: float, trail_pct: float, db, run_prefix: str = "trail") -> bool:
+    """
+    Ensure ``symbol`` has an open GTC trailing stop order with trail_percent <= trail_pct.
+    Cancels older static brackets or looser trails before submitting the tighter trail.
+    Returns True if a new trailing stop order was submitted.
+    """
+    open_orders = trading_client.get_orders(
+        GetOrdersRequest(status=QueryOrderStatus.OPEN, symbols=[symbol])
+    )
+    for o in open_orders:
+        o_type = getattr(getattr(o, "type", None), "value", str(getattr(o, "type", ""))).lower()
+        existing_trail = getattr(o, "trail_percent", None)
+        if "trailing_stop" in o_type and existing_trail is not None and float(existing_trail) <= trail_pct:
+            return False
+
+    for o in open_orders:
+        trading_client.cancel_order_by_id(o.id)
+    if open_orders:
+        time.sleep(0.2)
+
+    tx = trading_client.submit_order(
+        TrailingStopOrderRequest(
+            symbol=symbol,
+            qty=qty,
+            side=OrderSide.SELL,
+            time_in_force=TimeInForce.GTC,
+            trail_percent=trail_pct,
+        )
+    )
+    db.add(
+        Order(
+            run_id=f"{run_prefix}_{uuid.uuid4().hex[:8]}",
+            symbol=symbol,
+            qty=qty,
+            side="sell",
+            status="submitted",
+            alpaca_id=str(tx.id),
+        )
+    )
+    db.commit()
+    logger.info(f" TRAILING STOP ARMED: {symbol} qty={qty} trail={trail_pct}% (GTC)")
+    return True
+
+
+def manage_winning_positions(alpaca_positions, db, tight_trail_pct: float | None = None) -> list[str]:
+    """
+    Ratchet stops on winning positions to GTC trailing stops so gains are locked in.
+    - Normal mode (tight_trail_pct=None): upgrades any managed long up >= TRAILING_ACTIVATE_PCT
+      to a TRAILING_STOP_PCT trailing stop.
+    - Daily profit lock mode (tight_trail_pct set): upgrades any green managed long (> 0%)
+      to the tighter trailing stop.
+    Returns list of symbols upgraded.
+    """
+    upgraded: list[str] = []
+    target_trail = tight_trail_pct if tight_trail_pct is not None else TRAILING_STOP_PCT
+    min_gain = 0.0 if tight_trail_pct is not None else TRAILING_ACTIVATE_PCT
+
+    for p in alpaca_positions:
+        if p.symbol not in TRADED_SYMBOLS:
+            continue
+        qty = float(p.qty)
+        if qty <= 0:
+            continue
+        plpc = _position_plpc(p)
+        if plpc > min_gain if tight_trail_pct is not None else plpc >= min_gain:
+            try:
+                if _ensure_trailing_stop(p.symbol, qty, target_trail, db):
+                    upgraded.append(p.symbol)
+            except Exception as e:
+                db.rollback()
+                logger.warning(f"Failed to set trailing stop on {p.symbol}: {e}")
+    return upgraded
+
+
+def eod_close_losers_keep_winners():
+    """
+    Called at 3:53 PM ET Mon-Fri.
+    - Winning positions (unrealized_plpc > 0): kept overnight, protected by GTC stops/trails.
+    - Flat or losing positions (unrealized_plpc <= 0): closed before market close to prevent
+      overnight gap risk on weak trades.
+    """
+    logger.info(" SMART EOD PROTOCOL: Cutting losers, keeping protected winners overnight")
+    db = SessionLocal()
+    try:
+        positions = trading_client.get_all_positions()
+        eod_run_id = f"eod_{uuid.uuid4().hex[:8]}"
+
+        for p in positions:
+            if p.symbol not in TRADED_SYMBOLS:
+                continue
+            qty_signed = float(p.qty)
+            qty = abs(qty_signed)
+            plpc = _position_plpc(p)
+
+            if qty_signed > 0 and plpc > 0:
+                logger.info(f" KEEPING WINNER OVERNIGHT: {p.symbol} ({plpc:+.2%}) — ensuring GTC trailing stop")
+                try:
+                    _ensure_trailing_stop(p.symbol, qty, TRAILING_STOP_PCT, db, run_prefix="eod_trail")
+                except Exception as e:
+                    db.rollback()
+                    logger.error(f"Failed to protect overnight winner {p.symbol}: {e}")
+                continue
+
+            # Cut losing or flat positions before the bell
+            logger.info(f" EOD CUTTING LOSER/FLAT: {p.symbol} ({plpc:+.2%}), qty={p.qty}")
+            try:
+                open_orders = trading_client.get_orders(
+                    GetOrdersRequest(status=QueryOrderStatus.OPEN, symbols=[p.symbol])
+                )
+                for o in open_orders:
+                    trading_client.cancel_order_by_id(o.id)
+                if open_orders:
+                    time.sleep(0.5)
+
+                side = OrderSide.SELL if qty_signed > 0 else OrderSide.BUY
+                tx = trading_client.submit_order(
+                    MarketOrderRequest(
+                        symbol=p.symbol,
+                        qty=qty,
+                        side=side,
+                        time_in_force=TimeInForce.DAY,
+                    )
+                )
+                db.add(
+                    Order(
+                        run_id=eod_run_id,
+                        symbol=p.symbol,
+                        qty=qty,
+                        side=side.value,
+                        status="submitted",
+                        alpaca_id=str(tx.id),
+                    )
+                )
+                db.commit()
+            except Exception as e:
+                db.rollback()
+                logger.error(f"Failed to close EOD loser {p.symbol}: {e}")
+
+        logger.info(" Smart EOD Protocol Complete.")
+    except Exception as e:
+        logger.error(f"Smart EOD Error: {e}")
+    finally:
+        db.close()
+
+
 def liquidate_all_positions():
     """
-    Called at 3:53 PM ET to exit all positions before market close.
+    Emergency full liquidation (manual 'Close All Positions' button).
+    Cancels all open orders and closes every managed position regardless of PnL.
     """
     logger.info(" END OF DAY PROTOCOL INITIATED: LIQUIDATING ALL POSITIONS")
     try:
@@ -480,7 +669,7 @@ async def execute_bot_cycle(dry_run: bool = False):
             # Still track total equity for metrics/agent context
             equity = float(acct.equity)
 
-            # Daily Loss Circuit Breaker: halt new live entries if intraday drawdown exceeds limit
+            # Intraday Portfolio Guardrails: Daily Profit Lock (+1.0%) & Daily Loss Circuit Breaker (-2.5%)
             raw_last_equity = getattr(acct, "last_equity", None)
             if not dry_run and raw_last_equity is not None:
                 last_equity = float(raw_last_equity)
@@ -495,6 +684,32 @@ async def execute_bot_cycle(dry_run: bool = False):
                         LoggingService(db).log_decision(run_id, {}, {}, {}, [], reasoning=reason)
                         MetricsService(db).record_daily_equity(equity)
                         return {"run_id": run_id, "status": "daily_loss_limit", "reason": reason}
+
+                    if daily_change_pct >= DAILY_PROFIT_TARGET_PCT:
+                        upgraded = await asyncio.to_thread(
+                            manage_winning_positions,
+                            alpaca_positions,
+                            db,
+                            PROFIT_LOCK_TRAIL_PCT,
+                        )
+                        reason = (
+                            f"Daily profit target reached ({daily_change_pct:+.2%} >= "
+                            f"+{DAILY_PROFIT_TARGET_PCT:.1%}). Locked winners with "
+                            f"{PROFIT_LOCK_TRAIL_PCT}% trailing stops ({upgraded}) and paused new entries."
+                        )
+                        logger.info(reason)
+                        LoggingService(db).log_decision(run_id, {}, {}, {}, [], reasoning=reason)
+                        MetricsService(db).record_daily_equity(equity)
+                        return {
+                            "run_id": run_id,
+                            "status": "daily_profit_locked",
+                            "reason": reason,
+                            "trailed_symbols": upgraded,
+                        }
+
+            # Ratchet stops on individual winning positions (>= +0.8%) to GTC trailing stops
+            if not dry_run and alpaca_positions:
+                await asyncio.to_thread(manage_winning_positions, alpaca_positions, db)
 
             latest_prices = bars['close'].groupby(level=0).last().to_dict()
 
@@ -557,6 +772,10 @@ async def execute_bot_cycle(dry_run: bool = False):
                 preserve_symbols = {
                     sym for sym, row in latest_signal_rows.iterrows() if row['trend'] >= 0.0
                 }
+            # Also preserve winning positions already trailing so their GTC trailing stop manages the exit
+            for p in alpaca_positions:
+                if p.symbol in symbols and float(p.qty) > 0 and _position_plpc(p) >= TRAILING_ACTIVATE_PCT:
+                    preserve_symbols.add(p.symbol)
 
             orders_to_place = calculate_orders(
                 current_positions,
@@ -599,7 +818,7 @@ async def execute_bot_cycle(dry_run: bool = False):
                             symbol=symbol,
                             qty=order["qty"],
                             side=OrderSide.BUY,
-                            time_in_force=TimeInForce.DAY,
+                            time_in_force=TimeInForce.GTC,
                             order_class=OrderClass.BRACKET,
                             take_profit=TakeProfitRequest(limit_price=limit_price),
                             stop_loss=StopLossRequest(stop_price=stop_price)

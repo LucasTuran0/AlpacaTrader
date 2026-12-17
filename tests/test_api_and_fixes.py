@@ -383,3 +383,206 @@ class TestGraphAndMetricsFixes:
         assert metrics["current_equity"] == 100000.0
         assert metrics["max_drawdown_pct"] == 0.0
         assert len(metrics["history"]) == 1
+
+
+class TestHybridProfitTakingAndSmartEOD:
+    def test_manage_winning_positions_ratchets_to_trailing_stop_without_churn(self, monkeypatch):
+        Session = _make_memory_session_factory()
+        submitted = []
+        canceled = []
+
+        class _Trading:
+            def __init__(self):
+                self.open_orders = {
+                    "NVDA": [SimpleNamespace(id="old-sl-1", type="stop", trail_percent=None)],
+                    "AAPL": [SimpleNamespace(id="existing-trail", type="trailing_stop", trail_percent="0.6")],
+                }
+
+            def get_orders(self, req):
+                return self.open_orders.get(req.symbols[0], [])
+
+            def cancel_order_by_id(self, oid):
+                canceled.append(oid)
+
+            def submit_order(self, req):
+                submitted.append(req)
+                return SimpleNamespace(id=f"trail-{req.symbol}")
+
+        monkeypatch.setattr(app_module, "trading_client", _Trading())
+
+        positions = [
+            # Up +1.2% with old static stop -> should upgrade to 0.6% GTC trailing stop
+            SimpleNamespace(symbol="NVDA", qty="50", unrealized_plpc="0.012"),
+            # Up +1.5% but already has 0.6% trailing stop -> should NOT churn
+            SimpleNamespace(symbol="AAPL", qty="20", unrealized_plpc="0.015"),
+            # Up only +0.3% (below 0.8% threshold) -> untouched
+            SimpleNamespace(symbol="GLD", qty="30", unrealized_plpc="0.003"),
+        ]
+
+        db = Session()
+        try:
+            upgraded = app_module.manage_winning_positions(positions, db)
+            assert upgraded == ["NVDA"]
+            assert canceled == ["old-sl-1"]
+            assert len(submitted) == 1
+            assert submitted[0].symbol == "NVDA"
+            assert submitted[0].trail_percent == app_module.TRAILING_STOP_PCT
+            assert submitted[0].time_in_force.value == "gtc"
+        finally:
+            db.close()
+
+    @pytest.mark.asyncio
+    async def test_daily_profit_target_locks_winners_and_pauses_entries(self, monkeypatch):
+        import pandas as pd
+
+        Session = _make_memory_session_factory()
+        monkeypatch.setattr(app_module, "SessionLocal", Session)
+        monkeypatch.setattr(app_module, "is_within_trading_hours", lambda now_ny=None: (True, None))
+
+        submitted = []
+
+        class _Provider:
+            def get_bars(self, symbols, lookback_days=5, timeframe=None):
+                return pd.DataFrame(
+                    [
+                        {
+                            "symbol": "NVDA",
+                            "timestamp": pd.Timestamp("2026-05-18T14:00:00Z"),
+                            "open": 100.0,
+                            "high": 102.0,
+                            "low": 99.5,
+                            "close": 101.5,
+                            "volume": 1000,
+                        }
+                    ]
+                ).set_index(["symbol", "timestamp"])
+
+            def get_latest_trades(self, symbols):
+                return {"NVDA": SimpleNamespace(price=101.5)}
+
+        class _Trading:
+            def get_account(self):
+                # Up +1.2% intraday (>= +1.0% daily profit lock)
+                return SimpleNamespace(
+                    cash=50000.0,
+                    equity=101200.0,
+                    last_equity=100000.0,
+                    non_marginable_buying_power=50000.0,
+                )
+
+            def get_all_positions(self):
+                return [
+                    SimpleNamespace(symbol="NVDA", qty="100", market_value="10150", unrealized_plpc="0.015")
+                ]
+
+            def get_orders(self, _req):
+                return []
+
+            def cancel_order_by_id(self, _oid):
+                return None
+
+            def submit_order(self, req):
+                submitted.append(req)
+                return SimpleNamespace(id="tight-trail-1")
+
+        monkeypatch.setattr(app_module, "market_provider", _Provider())
+        monkeypatch.setattr(app_module, "trading_client", _Trading())
+
+        res = await app_module.execute_bot_cycle(dry_run=False)
+        assert res["status"] == "daily_profit_locked"
+        assert res["trailed_symbols"] == ["NVDA"]
+        assert len(submitted) == 1
+        assert submitted[0].trail_percent == app_module.PROFIT_LOCK_TRAIL_PCT
+
+    def test_eod_cuts_losers_and_keeps_winners_with_trailing_stops(self, monkeypatch):
+        Session = _make_memory_session_factory()
+        monkeypatch.setattr(app_module, "SessionLocal", Session)
+
+        submitted = []
+
+        class _Trading:
+            def get_all_positions(self):
+                return [
+                    SimpleNamespace(symbol="NVDA", qty="50", unrealized_plpc="0.014"),   # winner -> keep
+                    SimpleNamespace(symbol="AMD", qty="20", unrealized_plpc="-0.005"),  # loser -> close
+                ]
+
+            def get_orders(self, _req):
+                return []
+
+            def cancel_order_by_id(self, _oid):
+                return None
+
+            def submit_order(self, req):
+                submitted.append(req)
+                return SimpleNamespace(id=f"ord-{req.symbol}")
+
+        monkeypatch.setattr(app_module, "trading_client", _Trading())
+        app_module.eod_close_losers_keep_winners()
+
+        by_sym = {req.symbol: req for req in submitted}
+        assert set(by_sym.keys()) == {"NVDA", "AMD"}
+        # NVDA kept overnight with GTC trailing stop
+        assert getattr(by_sym["NVDA"], "trail_percent", None) == app_module.TRAILING_STOP_PCT
+        assert by_sym["NVDA"].time_in_force.value == "gtc"
+        # AMD closed with DAY market sell
+        assert getattr(by_sym["AMD"], "trail_percent", None) is None
+        assert by_sym["AMD"].side.value == "sell"
+        assert by_sym["AMD"].time_in_force.value == "day"
+
+    @pytest.mark.asyncio
+    async def test_trailing_stop_exit_fill_updates_bandit(self, monkeypatch):
+        Session = _make_memory_session_factory()
+        monkeypatch.setattr(app_module, "SessionLocal", Session)
+
+        db = Session()
+        params = {"fast": 12, "slow": 36, "vol_target": 0.2, "threshold": 0.0025}
+        db.add(Decision(run_id="entry-run-1", params_used=params, signals={}, targets={}, reasoning="buy"))
+        db.add(
+            Order(
+                run_id="entry-run-1",
+                symbol="NVDA",
+                qty=50.0,
+                side="buy",
+                status="fill",
+                alpaca_id="buy-1",
+                entry_price=100.0,
+            )
+        )
+        db.add(
+            Order(
+                run_id="trail_abc",
+                symbol="NVDA",
+                qty=50.0,
+                side="sell",
+                status="submitted",
+                alpaca_id="trail-sell-1",
+            )
+        )
+        db.commit()
+        db.close()
+
+        await app_module.handle_trade_update(
+            SimpleNamespace(
+                event="fill",
+                order=SimpleNamespace(
+                    id="trail-sell-1",
+                    parent_id=None,
+                    symbol="NVDA",
+                    side="sell",
+                    qty="50",
+                    filled_qty="50",
+                    filled_avg_price="102.0",
+                ),
+            )
+        )
+
+        db = Session()
+        try:
+            decision = db.query(Decision).filter(Decision.run_id == "entry-run-1").first()
+            bandit_row = db.query(BanditState).first()
+            assert pytest.approx(decision.reward, rel=1e-4) == 0.02
+            assert bandit_row is not None
+            assert pytest.approx(bandit_row.avg_reward, rel=1e-4) == 0.02
+        finally:
+            db.close()
