@@ -141,6 +141,7 @@ def patched_cycle_deps(monkeypatch):
             }
 
     monkeypatch.setattr(app_module, "AgenticExecutor", _FakeAgenticExecutor)
+    monkeypatch.setattr(app_module, "is_within_trading_hours", lambda now_ny=None: (True, None))
 
     original_override = app_module.risk_override
     original_epsilon = app_module.bandit_epsilon_override

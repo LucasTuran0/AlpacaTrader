@@ -25,7 +25,7 @@ export default function EquityChart() {
     <div className="rounded-lg border border-[var(--color-border)] bg-[var(--color-bg-card)] p-5">
       <h2 className="mb-4 text-lg font-semibold">Equity Curve</h2>
       {data.length === 0 ? (
-        <p className="py-12 text-center text-[var(--color-text-muted)]">No equity data yet. Run the bot or a backtest to generate data.</p>
+        <p className="py-12 text-center text-[var(--color-text-muted)]">No live equity data yet. Run a bot cycle to record account equity.</p>
       ) : (
         <ResponsiveContainer width="100%" height={300}>
           <LineChart data={data}>

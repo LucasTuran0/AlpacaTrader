@@ -15,9 +15,9 @@ async def main():
         
     query = sys.argv[1]
     
-    print(f"--- PaperPilot Agent ---")
+    print("--- PaperPilot Agent ---")
     print(f"Goal: {query}")
-    print(f"------------------------")
+    print("------------------------")
     
     agent = PaperPilotAgent()
     try:

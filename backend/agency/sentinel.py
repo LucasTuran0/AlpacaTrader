@@ -24,14 +24,19 @@ class SentinelShield:
         self.provider = MarketDataProvider()
         self._init_cache()
 
-    def analyze_vix_regime(self, vix_price: float) -> str:
-        """Detect risk regime based on VIX."""
+    @staticmethod
+    def classify_vix_regime(vix_price: float) -> str:
+        """Pure VIX regime classification without initializing LLM/data clients."""
         if vix_price >= 30:
             return "CRISIS"
         elif vix_price >= 20:
             return "SHIELD_ACTIVE"
         else:
             return "SAFE"
+
+    def analyze_vix_regime(self, vix_price: float) -> str:
+        """Detect risk regime based on VIX."""
+        return self.classify_vix_regime(vix_price)
 
     def _init_cache(self) -> None:
         self._cached_score: float = 0.0

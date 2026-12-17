@@ -10,36 +10,41 @@ def calculate_orders(
 ) -> List[Dict[str, Any]]:
     """
     Generates orders to move from current positions to target values.
-    Enforces a maximum number of concurrent positions.
+    Enforces a maximum number of concurrent managed positions.
     """
-    buy_orders = []
+    new_buy_orders = []
+    topup_buy_orders = []
     sell_orders = []
-    
+    full_exit_symbols = set()
+
     current_qtys = {p['symbol']: float(p['qty']) for p in current_positions}
-    
+    allowed_set = set(only_allow_symbols) if only_allow_symbols is not None else None
+
     all_symbols = set(current_qtys.keys()) | set(target_values.keys())
-    
-    if only_allow_symbols is not None:
-        allowed_set = set(only_allow_symbols)
+    if allowed_set is not None:
         all_symbols = [s for s in all_symbols if s in allowed_set]
-    
+
     for symbol in all_symbols:
         target_val = target_values.get(symbol, 0.0)
         curr_qty = current_qtys.get(symbol, 0.0)
         price = current_prices.get(symbol)
-        
-        if not price:
+
+        if not price or price <= 0:
             continue
-            
+
         target_qty = floor(target_val / price)
         diff_qty = target_qty - curr_qty
-        
+
         if diff_qty == 0:
             continue
-            
+
         side = "buy" if diff_qty > 0 else "sell"
-        abs_qty = int(abs(diff_qty))
-        
+        if side == "sell" and target_qty == 0 and curr_qty > 0:
+            full_exit_symbols.add(symbol)
+            abs_qty = curr_qty if curr_qty != int(curr_qty) else int(curr_qty)
+        else:
+            abs_qty = int(abs(diff_qty))
+
         if abs_qty > 0:
             order = {
                 "symbol": symbol,
@@ -50,17 +55,28 @@ def calculate_orders(
                 "_target_val": abs(target_val),
             }
             if side == "buy":
-                buy_orders.append(order)
+                if curr_qty > 0:
+                    topup_buy_orders.append(order)
+                else:
+                    new_buy_orders.append(order)
             else:
                 sell_orders.append(order)
 
-    # Enforce position limit: count current held + new buys
-    current_held = sum(1 for q in current_qtys.values() if q > 0)
-    available_slots = max(0, max_positions - current_held)
+    # Enforce position limit across managed positions only, accounting for full exits
+    managed_held = sum(
+        1
+        for sym, q in current_qtys.items()
+        if q > 0
+        and (allowed_set is None or sym in allowed_set)
+        and sym not in full_exit_symbols
+    )
+    available_slots = max(0, max_positions - managed_held)
 
-    if len(buy_orders) > available_slots:
-        buy_orders.sort(key=lambda o: o["_target_val"], reverse=True)
-        buy_orders = buy_orders[:available_slots]
+    if len(new_buy_orders) > available_slots:
+        new_buy_orders.sort(key=lambda o: o["_target_val"], reverse=True)
+        new_buy_orders = new_buy_orders[:available_slots]
+
+    buy_orders = topup_buy_orders + new_buy_orders
 
     # Strip internal sort key before returning
     for o in buy_orders:

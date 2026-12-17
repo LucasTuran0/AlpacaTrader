@@ -1,5 +1,9 @@
 FROM node:20-slim AS builder
 WORKDIR /app
+ARG VITE_BACKEND_URL
+ARG VITE_WS_URL
+ENV VITE_BACKEND_URL=$VITE_BACKEND_URL
+ENV VITE_WS_URL=$VITE_WS_URL
 COPY frontend/package*.json ./
 RUN npm ci
 COPY frontend/ .

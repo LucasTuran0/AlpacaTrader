@@ -1,4 +1,4 @@
-# railway-setup.ps1
+﻿# railway-setup.ps1
 # Run this from the repo root AFTER running `railway login` in your terminal.
 # Usage: .\scripts\railway-setup.ps1
 
@@ -41,6 +41,13 @@ $alpacaSecret = Prompt-Secret "ALPACA_API_SECRET" "Alpaca paper/live secret"
 $alpacaPaper  = Read-Host "ALPACA_PAPER (true/false, default=true)"
 if (-not $alpacaPaper) { $alpacaPaper = "true" }
 $googleKey    = Prompt-Secret "GOOGLE_API_KEY"    "Google Gemini API key"
+$apiAuthToken = Read-Host "API_AUTH_TOKEN (leave blank to auto-generate a random secret)"
+if (-not $apiAuthToken) {
+    $bytes = New-Object byte[] 32
+    [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+    $apiAuthToken = [Convert]::ToBase64String($bytes) -replace '[+/=]', ''
+    Write-Host "Generated API_AUTH_TOKEN (save this to unlock the dashboard): $apiAuthToken" -ForegroundColor Yellow
+}
 
 # ── 4. Backend service ───────────────────────────────────────────────────────
 Write-Host "`n=== Step 4: Creating backend service ===" -ForegroundColor Cyan
@@ -50,7 +57,10 @@ Write-Host "Setting backend env vars..." -ForegroundColor Yellow
 railway variable set "ALPACA_API_KEY=$alpacaKey"       --service backend
 railway variable set "ALPACA_API_SECRET=$alpacaSecret" --service backend
 railway variable set "ALPACA_PAPER=$alpacaPaper"       --service backend
+railway variable set "ALPACA_DATA_FEED=iex"            --service backend
 railway variable set "GOOGLE_API_KEY=$googleKey"       --service backend
+railway variable set "DB_DIR=/data"                    --service backend
+railway variable set "API_AUTH_TOKEN=$apiAuthToken"    --service backend
 
 # ── 5. Backend domain ────────────────────────────────────────────────────────
 Write-Host "`n=== Step 5: Generating backend domain ===" -ForegroundColor Cyan
@@ -65,7 +75,7 @@ $backendWss    = "wss://$backendDomain"
 
 # ── 6. Backend volume (SQLite persistence) ───────────────────────────────────
 Write-Host "`n=== Step 6: Attaching SQLite volume ===" -ForegroundColor Cyan
-railway volume add --mount-path /app/backend --service backend
+railway volume add --mount-path /data --service backend
 
 # ── 7. Deploy backend ────────────────────────────────────────────────────────
 Write-Host "`n=== Step 7: Deploying backend ===" -ForegroundColor Cyan

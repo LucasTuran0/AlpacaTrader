@@ -7,20 +7,37 @@ from dotenv import load_dotenv
 load_dotenv()
 
 API_URL = os.getenv("BOT_API_URL", "http://localhost:8000")
+API_AUTH_TOKEN = os.getenv("API_AUTH_TOKEN", "").strip()
 
 mcp = FastMCP("PaperPilot Brain")
 
 
+def _auth_headers() -> dict[str, str]:
+    if API_AUTH_TOKEN:
+        return {"Authorization": f"Bearer {API_AUTH_TOKEN}"}
+    return {}
+
+
 async def _get(path: str, params: dict | None = None) -> dict:
     async with httpx.AsyncClient() as client:
-        resp = await client.get(f"{API_URL}{path}", params=params, timeout=15.0)
+        resp = await client.get(
+            f"{API_URL}{path}",
+            params=params,
+            headers=_auth_headers(),
+            timeout=15.0,
+        )
         resp.raise_for_status()
         return resp.json()
 
 
 async def _post(path: str, body: dict | None = None) -> dict:
     async with httpx.AsyncClient() as client:
-        resp = await client.post(f"{API_URL}{path}", json=body, timeout=30.0)
+        resp = await client.post(
+            f"{API_URL}{path}",
+            json=body,
+            headers=_auth_headers(),
+            timeout=30.0,
+        )
         resp.raise_for_status()
         return resp.json()
 
@@ -32,9 +49,9 @@ async def _post(path: str, body: dict | None = None) -> dict:
 @mcp.tool()
 async def get_portfolio_snapshot() -> str:
     """
-    Returns a comprehensive snapshot of the trading bot state in one call:
-    account equity, buying power, all current positions with unrealized PnL,
-    current VIX regime, and whether trading is currently blocked.
+    Returns a summary snapshot of the trading bot state in one call:
+    account equity, buying power, current VIX regime, whether trading is
+    currently blocked, and historical equity/drawdown metrics.
     Use this as the first tool call to understand the full picture.
     """
     try:

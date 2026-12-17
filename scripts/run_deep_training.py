@@ -2,13 +2,10 @@ import sys
 import os
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 import logging
-import time
-from datetime import datetime, timedelta
 from backend.backtest import run_backtest
 from backend.services.optimizer import generate_parameter_grid, mutate_parameters
 from backend.db import SessionLocal
 from backend.learning import EpsilonGreedyBandit
-from backend.services.advisor import StrategyAdvisor
 import subprocess
 
 def run_deep_training_session():

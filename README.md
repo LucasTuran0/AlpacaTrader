@@ -27,14 +27,15 @@ Frontend (React + Vite)         Backend (FastAPI)              External
 
 ## Key Features
 
-- **Live Streaming**: The backend uses Alpaca’s streaming APIs (`StockDataStream` for live trades, `TradingStream` for order lifecycle events) with exponential backoff reconnect. Material price moves can trigger another bot cycle. The dashboard uses a separate **FastAPI** WebSocket at `/ws/logs` to tail logs—it does not open a browser WebSocket directly to Alpaca.
-- **Adaptive Parameters**: A multi-armed bandit stores per-arm stats and updates them from **realized** trade PnL when exits fill. By default, live trading uses the best historical arm (`get_best_arm`). If you set `/bot/bandit_epsilon` above `0.0`, live trading switches to epsilon-greedy exploration (`choose_arm`) using that value.
-- **VIX regimes (Sentinel)**: Live VIX is fetched via Yahoo Finance (cached briefly). `SentinelShield` maps VIX to **SAFE** (VIX < 20), **SHIELD_ACTIVE** (20 ≤ VIX < 30), or **CRISIS** (VIX ≥ 30). **CRISIS** blocks new entries in the LangGraph strategy node. The `/bot/risk_status` endpoint reports trading blocked only for **CRISIS** (or manual override to that mode) and for the **15:40 ET** no-new-entries cutoff—not for SHIELD_ACTIVE by itself.
+- **Live Market Data & Order Streaming**: The backend polls Alpaca's REST latest-trade endpoint (default `iex` feed, avoiding WebSocket connection-limit errors) during regular market hours (Mon–Fri 09:30–15:40 ET) and maintains a `TradingStream` WebSocket for real-time order fill updates with exponential backoff reconnect. The dashboard uses a separate **FastAPI** WebSocket at `/ws/logs` to tail logs.
+- **Adaptive Parameters**: A multi-armed bandit stores per-arm stats and updates them from **realized** trade returns (fractional PnL) when exits fill. By default, live trading uses `epsilon = 0.0` (exploiting the best historical arm via `get_best_arm`). If you set `/bot/bandit_epsilon` above `0.0`, live trading switches to epsilon-greedy exploration (`choose_arm`).
+- **Public Read-Only Demo + Admin Auth**: Set `API_AUTH_TOKEN` in production to keep the dashboard publicly viewable (equity, charts, trade history, risk status, live logs) while locking all mutating `POST` actions behind a bearer token and an inline **Admin Unlock** button in the Controls card. When unset locally, all controls are unlocked by default.
+- **VIX regimes (Sentinel)**: Live VIX is fetched via Yahoo Finance (cached briefly). `SentinelShield` maps VIX to **SAFE** (VIX < 20), **SHIELD_ACTIVE** (20 ≤ VIX < 30), or **CRISIS** (VIX ≥ 30). **CRISIS** blocks new entries in the LangGraph strategy node. The `/bot/risk_status` endpoint reports trading blocked for **CRISIS** (or manual override to that mode) and outside regular entry hours (**Mon–Fri 09:30–15:40 ET**).
 - **VIX-aware position sizing**: Independently of the named regime, `size_position` scales the vol target down when **VIX > 25** (defensive) or **> 35** (much smaller targets). Regime labels and these sizing cutoffs are related but use **different thresholds**; see `backend/agency/sentinel.py` and `backend/strategy/risk.py`.
-- **AI Sentiment Analysis**: LLM-powered news headline analysis to detect extreme bearish sentiment and block entries.
+- **AI Sentiment Analysis**: LLM-powered news headline analysis (cached for 5 minutes or until VIX shifts) to detect extreme bearish sentiment and block entries unless overridden to `SAFE`.
 - **Bracket Orders**: Every entry uses bracket orders with take-profit and stop-loss legs for automated risk management.
 - **EOD Liquidation**: Background scheduler closes all positions at 3:53 PM ET to avoid overnight exposure.
-- **Position Limits**: Configurable maximum concurrent positions (default 6) to prevent overexposure.
+- **Position Limits**: Configurable maximum concurrent managed positions (default 6) to prevent overexposure.
 - **Backtesting Suite**: Walk-forward validation, blind out-of-sample testing, Monte Carlo robustness analysis, and flash crash stress testing.
 
 ## Setup

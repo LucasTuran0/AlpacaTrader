@@ -4,7 +4,6 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 from backend.db import SessionLocal
 from backend.models import DailyEquity, Decision
 import pandas as pd
-from datetime import datetime
 
 def analyze_results():
     db = SessionLocal()
@@ -36,7 +35,7 @@ def analyze_results():
     wins = [d for d in decisions if d.reward > 0]
     win_rate = (len(wins) / len(decisions)) * 100 if decisions else 0
 
-    print(f"\n---  Final Blind Out-of-Sample Analysis  ---")
+    print("\n---  Final Blind Out-of-Sample Analysis  ---")
     print(f"Window: {df.iloc[0]['date']} to {df.iloc[-1]['date']}")
     print(f"Initial Equity: ${start_equity:,.2f}")
     print(f"Final Equity:   ${end_equity:,.2f}")

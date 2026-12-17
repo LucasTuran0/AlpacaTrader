@@ -17,7 +17,7 @@ def test_bandit_feedback_loop():
         sys.exit(1)
         
     data = resp.json()
-    run_id = data['run_id']
+    print(f"   - Run ID: {data['run_id']}")
     decision_id = 1 # Assuming first run on new DB, or we need to fetch logs to get ID
     
     # Fetch logs to get the real decision ID

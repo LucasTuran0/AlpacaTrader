@@ -12,8 +12,8 @@ from backend.strategy.risk import compute_volatility, size_position
 from backend.config import TRADED_SYMBOLS
 import yfinance as yf
 
-# Load env from backend folder (still needed for DB/keys if used elsewhere)
-load_dotenv("backend/.env")
+# Load env from repo root .env
+load_dotenv()
 
 logger = logging.getLogger("PaperPilot")
 
@@ -23,9 +23,11 @@ def run_backtest(days_to_sim=200, start_date=None, end_date=None, reset_bandit=T
     db = SessionLocal()
     provider = MarketDataProvider()
     try:
-        # Clear old training state for a clean run if requested
+        # Clear old training/backtest state for a clean run if requested
         if reset_bandit:
             db.query(BanditState).delete()
+            db.query(DailyEquity).filter(DailyEquity.source == "backtest").delete()
+            db.query(Decision).filter(Decision.run_id.like("sim_%")).delete()
             db.commit()
 
         bandit = EpsilonGreedyBandit(db)
@@ -126,13 +128,15 @@ def run_backtest(days_to_sim=200, start_date=None, end_date=None, reset_bandit=T
             # C. Risk Scaling
             current_vol = compute_volatility(current_data, timeframe=timeframe)
             
-            # Extract VIX for regime detection. 
-            # If intraday, we match the current_date's calendar date to the VIX daily close.
+            # Extract VIX for regime detection.
+            # Normalize to tz-naive date so tz-aware Alpaca 1m timestamps match yfinance daily VIX.
             vix_today = 20.0
-            if vix_bars is not None:
-                v_lookup = current_date.normalize() if hasattr(current_date, 'normalize') else current_date
+            if vix_bars is not None and not vix_bars.empty:
+                ts = pd.Timestamp(current_date)
+                v_lookup = (ts.tz_localize(None) if ts.tzinfo is not None else ts).normalize()
                 if v_lookup in vix_bars.index:
-                    vix_today = vix_bars.loc[v_lookup]['close']
+                    val = vix_bars.loc[v_lookup]["close"]
+                    vix_today = float(val.iloc[0]) if hasattr(val, "iloc") else float(val)
 
             targets = size_position(
                 signals, 
@@ -184,10 +188,12 @@ def run_backtest(days_to_sim=200, start_date=None, end_date=None, reset_bandit=T
                     else:
                         daily_pnl += (target_usd / price_initial) * (price_final - price_initial)
             
-            # E. Update Training State
+            # E. Update Training State (use fractional return to match live bandit scale)
+            prev_equity = equity
             equity += daily_pnl
+            daily_return = (daily_pnl / prev_equity) if prev_equity > 0 else 0.0
             if is_training:
-                bandit.update_arm(params_used, daily_pnl)
+                bandit.update_arm(params_used, daily_return)
             
             # F. Persist to DB
             run_id = f"sim_{current_date.strftime('%Y%m%d')}"
@@ -217,9 +223,9 @@ def run_backtest(days_to_sim=200, start_date=None, end_date=None, reset_bandit=T
                 signals=sig_dict,
                 targets=targets,
                 reasoning=analysis_text,
-                reward=daily_pnl
+                reward=daily_return
             )
-            db.merge(decision)
+            db.add(decision)
             
             eq_record = DailyEquity(
                 date=pd.to_datetime(current_date).to_pydatetime(),
@@ -227,7 +233,7 @@ def run_backtest(days_to_sim=200, start_date=None, end_date=None, reset_bandit=T
                 drawdown_pct=0.0,
                 source="backtest"
             )
-            db.merge(eq_record)
+            db.add(eq_record)
             
             if (i - sim_start_index) % 10 == 0:
                 year_indicator = current_date.year

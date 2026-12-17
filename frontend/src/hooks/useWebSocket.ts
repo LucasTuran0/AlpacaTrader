@@ -21,9 +21,12 @@ export function useWebSocket(url: string, maxMessages = 200) {
       });
     };
 
-    ws.onclose = () => {
+    ws.onclose = (event) => {
       setConnected(false);
-      reconnectTimer.current = setTimeout(connect, 3000);
+      // Do not spin-reconnect on auth failure (1008 Policy Violation)
+      if (event.code !== 1008) {
+        reconnectTimer.current = setTimeout(connect, 3000);
+      }
     };
 
     ws.onerror = () => ws.close();

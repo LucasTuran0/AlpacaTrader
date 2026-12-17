@@ -1,7 +1,6 @@
 import sqlite3
 import os
 import pandas as pd
-from datetime import datetime, timedelta
 
 db_path = os.path.join(os.path.dirname(__file__), "..", "backend", "alpaca_trader_v3.db")
 print(f"Connecting to database at {db_path}")

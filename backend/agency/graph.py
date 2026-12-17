@@ -47,6 +47,19 @@ async def _ensure_mcp_tools():
     return _mcp_tools
 
 
+async def close_mcp_tools():
+    """Cleanly tear down any lazily opened MCP subprocesses on app shutdown."""
+    global _mcp_tools_loaded, _mcp_tools, _mcp_manager
+    if _mcp_manager is not None:
+        try:
+            await _mcp_manager.__aexit__(None, None, None)
+        except Exception as e:
+            logger.warning(f"AGENTIC_MODE: error closing MCP manager: {e}")
+        _mcp_manager = None
+    _mcp_tools = []
+    _mcp_tools_loaded = False
+
+
 # --- Nodes ---
 
 async def sentinel_node(state: AgentState):
@@ -117,7 +130,7 @@ def strategy_node(state: AgentState):
 
     db = SessionLocal()
     try:
-        eps = float(state["market_context"].get("epsilon", 0.2))
+        eps = float(state["market_context"].get("epsilon", 0.0))
         bandit = EpsilonGreedyBandit(db, epsilon=eps)
         selected_arm = bandit.choose_arm() if eps > 0 else bandit.get_best_arm()
 
@@ -143,8 +156,9 @@ def executor_node(state: AgentState):
     if proposal["action"] == "HOLD":
         return {"decision_reasoning": reasoning + " [Executor] No action taken."}
 
+    override_mode = state["market_context"].get("risk_override")
     sentiment = state["market_context"].get("sentiment", 0.0)
-    if sentiment < -0.3 and proposal["action"] == "TRADE":
+    if override_mode != "SAFE" and sentiment < -0.3 and proposal["action"] == "TRADE":
         return {
             "trade_proposal": {"action": "HOLD"},
             "decision_reasoning": reasoning + " [Executor] Risk-off: News sentiment too bearish.",

@@ -14,7 +14,6 @@ def run_walk_forward():
     # Test: 2025 -> Today
     today = datetime.now()
     one_year_ago = today - timedelta(days=365)
-    three_years_ago = today - timedelta(days=365 * 3)
 
     logger.info(" Step 1: Training Phase (Lookback Period)")
     logger.info("Processing 2 years of history to train the Bandit...")

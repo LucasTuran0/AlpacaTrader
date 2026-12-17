@@ -35,7 +35,8 @@ def run_monte_carlo(iterations=1000):
             
             universe_equity = initial_equity
             for ret in shuffled:
-                universe_equity += ret
+                # Rewards are fractional returns (e.g., 0.02 = +2%)
+                universe_equity *= (1.0 + ret)
                 if universe_equity <= 0:
                     ruined_count += 1
                     universe_equity = 0

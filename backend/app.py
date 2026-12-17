@@ -1,3 +1,4 @@
+import hmac
 import json as _json
 import os
 import time
@@ -5,16 +6,24 @@ import uuid
 import logging
 import logging.handlers
 import asyncio
-from typing import List
+from typing import List, Literal
 from datetime import datetime
 import pytz
 from contextlib import asynccontextmanager
 import pandas as pd
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect, BackgroundTasks
+from fastapi import (
+    FastAPI,
+    HTTPException,
+    WebSocket,
+    WebSocketDisconnect,
+    BackgroundTasks,
+    Depends,
+    Header,
+)
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, field_validator
 from apscheduler.schedulers.background import BackgroundScheduler
 
 from alpaca.trading.client import TradingClient
@@ -48,14 +57,18 @@ class ConnectionManager:
         self.active_connections.append(websocket)
 
     def disconnect(self, websocket: WebSocket):
-        self.active_connections.remove(websocket)
+        if websocket in self.active_connections:
+            self.active_connections.remove(websocket)
 
     async def broadcast(self, message: str):
-        for connection in self.active_connections:
+        dead: List[WebSocket] = []
+        for connection in list(self.active_connections):
             try:
                 await connection.send_text(message)
             except Exception:
-                pass
+                dead.append(connection)
+        for connection in dead:
+            self.disconnect(connection)
 
 manager = ConnectionManager()
 
@@ -95,9 +108,54 @@ if not API_KEY or not API_SECRET:
 trading_client = TradingClient(API_KEY, API_SECRET, paper=PAPER)
 market_provider = MarketDataProvider()
 
-# --- Runtime Overrides (settable via API) ---
+# --- Runtime Overrides & Concurrency ---
 risk_override: str | None = None  # None = use auto-detection, or "SAFE"/"SHIELD_ACTIVE"/"CRISIS"
-bandit_epsilon_override: float | None = None  # None = use default from EpsilonGreedyBandit
+bandit_epsilon_override: float | None = None  # None = default 0.0 (exploit best arm)
+_cycle_lock = asyncio.Lock()
+
+
+# --- Auth Helpers ---
+def _get_api_auth_token() -> str | None:
+    token = os.getenv("API_AUTH_TOKEN", "").strip()
+    return token or None
+
+
+def _is_valid_token(candidate: str | None) -> bool:
+    expected = _get_api_auth_token()
+    if expected is None:
+        return True
+    if not candidate:
+        return False
+    return hmac.compare_digest(candidate, expected)
+
+
+def _extract_bearer_token(authorization: str | None) -> str | None:
+    if not authorization:
+        return None
+    parts = authorization.split(" ", 1)
+    if len(parts) == 2 and parts[0].lower() == "bearer":
+        return parts[1].strip()
+    return None
+
+
+def require_auth(authorization: str | None = Header(default=None)) -> None:
+    if not _is_valid_token(_extract_bearer_token(authorization)):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+
+def is_within_trading_hours(now_ny: datetime | None = None) -> tuple[bool, str | None]:
+    """Return (allowed, reason) for regular US equities entry hours (Mon-Fri 09:30-15:40 ET)."""
+    if now_ny is None:
+        tz_ny = pytz.timezone("America/New_York")
+        now_ny = datetime.now(tz_ny)
+    if now_ny.weekday() >= 5:
+        return False, "Market closed (weekend)"
+    hm = (now_ny.hour, now_ny.minute)
+    if hm < (9, 30):
+        return False, "Pre-market (opens 09:30 ET)"
+    if hm >= (15, 40):
+        return False, "Time cutoff / after-hours (15:40 ET)"
+    return True, None
 
 def _patch_missing_columns():
     """Idempotently add columns that exist in the SQLAlchemy models but are
@@ -138,69 +196,112 @@ async def lifespan(app: FastAPI):
     logger.info(" Starting PaperPilot Backend...")
     Base.metadata.create_all(bind=engine)
     _patch_missing_columns()
-    
+
+    if _get_api_auth_token() is None:
+        logger.warning("API_AUTH_TOKEN is unset — API endpoints are unprotected (OK for local dev only).")
+
     # Initialize Streaming Service
-    # We pass BOTH price trigger and trade update handlers
-    stream_svc = AlpacaStreamingService(execute_bot_cycle, handle_trade_update)
-    
+    # We pass price trigger, trade update handler, and market-hours guard
+    stream_svc = AlpacaStreamingService(
+        execute_bot_cycle,
+        handle_trade_update,
+        market_open_check=lambda: is_within_trading_hours()[0],
+    )
+
     # Start stream in the background
-    asyncio.create_task(stream_svc.start())
+    stream_task = asyncio.create_task(stream_svc.start())
     logger.info(" Real-Time 'Alpha-Stream' + 'Learning-Loop' Connected.")
 
     # Start Scheduler for EOD Liquidation
     scheduler.add_job(liquidate_all_positions, 'cron', day_of_week='mon-fri', hour=15, minute=53)
     scheduler.start()
     logger.info(" EOD Liquidation Scheduler Armed (15:53 ET)")
-    
+
     yield
-    
+
     scheduler.shutdown()
     await stream_svc.stop()
+    if not stream_task.done():
+        stream_task.cancel()
+        await asyncio.gather(stream_task, return_exceptions=True)
+
+    from backend.agency.graph import close_mcp_tools
+    await close_mcp_tools()
     logger.info(" Shutting down...")
 
 async def handle_trade_update(data):
     """
     Called by AlpacaStreamingService when an order event occurs.
-    Updates the bandit based on PnL of closed trades.
+    Updates order status and bandit stats based on realized PnL of closed trades.
     Retries on SQLite lock errors.
     """
     for attempt in range(3):
         db = SessionLocal()
         try:
-            event = data.event
+            event = str(data.event)
             order = data.order
             symbol = order.symbol
             alpaca_id = str(order.id)
-            
+            parent_id = getattr(order, 'parent_id', None)
+
             db_order = db.query(Order).filter(Order.alpaca_id == alpaca_id).first()
-            if not db_order:
-                parent_id = getattr(order, 'parent_id', None)
-                if parent_id:
-                    db_order = db.query(Order).filter(Order.alpaca_id == str(parent_id)).first()
-            
+
             if db_order:
-                db_order.status = event
+                # Direct match on an order we track (entry or standalone exit).
+                # Never downgrade a filled order back to an earlier/non-terminal state.
+                if db_order.status != "fill" or event == "fill":
+                    db_order.status = event
                 if event == "fill":
-                    fill_price = float(order.filled_avg_price)
-                    is_exit = hasattr(order, 'parent_id') and order.parent_id is not None
-                    
-                    if not is_exit:
+                    raw_price = getattr(order, "filled_avg_price", None)
+                    if raw_price is not None:
+                        fill_price = float(raw_price)
                         db_order.entry_price = fill_price
-                        logger.info(f" ENTRY Filled: {symbol} at {fill_price}")
-                    else:
-                        entry_price = db_order.entry_price
-                        if entry_price:
-                            side_mult = 1 if db_order.side == "buy" else -1
-                            pnl_pct = (fill_price - entry_price) / entry_price * side_mult
-                            
-                            decision = db.query(Decision).filter(Decision.run_id == db_order.run_id).first()
-                            if decision:
-                                bandit = EpsilonGreedyBandit(db)
-                                bandit.update_arm(decision.params_used, pnl_pct)
-                                decision.reward = (decision.reward or 0) + pnl_pct
-                                logger.info(f" PROFIT TAKEN: {symbol} PnL: {pnl_pct:.2%}. Bandit Optimized.")
-                
+                        logger.info(f" ORDER Filled: {symbol} ({db_order.side}) at {fill_price}")
                 db.commit()
+                return
+
+            if parent_id:
+                parent_order = db.query(Order).filter(Order.alpaca_id == str(parent_id)).first()
+                if not parent_order:
+                    return
+
+                # Child bracket leg (TP/SL): NEVER overwrite parent_order.status,
+                # otherwise OCO sibling 'canceled' events erase filled parent entries!
+                if event == "fill":
+                    raw_price = getattr(order, "filled_avg_price", None)
+                    if raw_price is None:
+                        logger.warning(f"Child fill for {symbol} ({alpaca_id}) missing filled_avg_price")
+                        return
+
+                    fill_price = float(raw_price)
+                    raw_side = getattr(order, "side", "sell")
+                    side_str = getattr(raw_side, "value", str(raw_side)).lower().split(".")[-1]
+                    raw_qty = getattr(order, "filled_qty", None) or getattr(order, "qty", None) or parent_order.qty
+
+                    exit_order = Order(
+                        run_id=parent_order.run_id,
+                        symbol=symbol,
+                        qty=float(raw_qty),
+                        side=side_str,
+                        status="fill",
+                        alpaca_id=alpaca_id,
+                        parent_order_id=str(parent_id),
+                        entry_price=fill_price,
+                    )
+                    db.add(exit_order)
+
+                    entry_price = parent_order.entry_price
+                    if entry_price and entry_price > 0:
+                        side_mult = 1 if parent_order.side == "buy" else -1
+                        pnl_pct = (fill_price - entry_price) / entry_price * side_mult
+
+                        decision = db.query(Decision).filter(Decision.run_id == parent_order.run_id).first()
+                        if decision:
+                            bandit = EpsilonGreedyBandit(db)
+                            bandit.update_arm(decision.params_used, pnl_pct)
+                            decision.reward = (decision.reward or 0.0) + pnl_pct
+                            logger.info(f" EXIT FILLED: {symbol} PnL: {pnl_pct:.2%}. Bandit Optimized.")
+                    db.commit()
             return
         except Exception as e:
             db.rollback()
@@ -254,20 +355,35 @@ def liquidate_all_positions():
         
         # 2. Close all positions (handle both long and short)
         positions = trading_client.get_all_positions()
-        for p in positions:
-            if p.symbol in TRADED_SYMBOLS:
-                qty = abs(float(p.qty))
-                side = OrderSide.SELL if float(p.qty) > 0 else OrderSide.BUY
-                logger.info(f"Closing {p.qty} of {p.symbol} ({side.value}) for EOD...")
-                try:
-                    trading_client.submit_order(MarketOrderRequest(
-                        symbol=p.symbol,
-                        qty=qty,
-                        side=side,
-                        time_in_force=TimeInForce.DAY
-                    ))
-                except Exception as e:
-                    logger.error(f"Failed to liquidate {p.symbol}: {e}")
+        eod_run_id = f"eod_{uuid.uuid4().hex[:8]}"
+        db = SessionLocal()
+        try:
+            for p in positions:
+                if p.symbol in TRADED_SYMBOLS:
+                    qty = abs(float(p.qty))
+                    side = OrderSide.SELL if float(p.qty) > 0 else OrderSide.BUY
+                    logger.info(f"Closing {p.qty} of {p.symbol} ({side.value}) for EOD...")
+                    try:
+                        tx = trading_client.submit_order(MarketOrderRequest(
+                            symbol=p.symbol,
+                            qty=qty,
+                            side=side,
+                            time_in_force=TimeInForce.DAY
+                        ))
+                        db.add(Order(
+                            run_id=eod_run_id,
+                            symbol=p.symbol,
+                            qty=qty,
+                            side=side.value,
+                            status="submitted",
+                            alpaca_id=str(tx.id),
+                        ))
+                        db.commit()
+                    except Exception as e:
+                        db.rollback()
+                        logger.error(f"Failed to liquidate {p.symbol}: {e}")
+        finally:
+            db.close()
                     
         logger.info(" EOD Liquidation Complete. Sleep well.")
     except Exception as e:
@@ -275,203 +391,222 @@ def liquidate_all_positions():
 
 # --- Logic Core ---
 async def execute_bot_cycle(dry_run: bool = False):
-    run_id = str(uuid.uuid4())
-    logger.info(f"--- Starting Cycle {run_id} (Dry Run: {dry_run}) ---")
-    db = SessionLocal()
-    try:
-        # Time Check: Stop entries after 3:40 PM ET
-        tz_ny = pytz.timezone("America/New_York")
-        now_ny = datetime.now(tz_ny)
-        if now_ny.hour == 15 and now_ny.minute >= 40:
-             logger.info(f" Market Closing Soon ({now_ny.strftime('%H:%M')}). Skipping new entries.")
-             return
+    if _cycle_lock.locked():
+        logger.info("Skipping bot cycle: another cycle is already in progress.")
+        return {"run_id": None, "status": "busy", "reason": "Another bot cycle is already running"}
 
-        symbols = TRADED_SYMBOLS
-        # Switch to 1-Minute bars + Live Injection for "Sliding Window" logic
-        tf = TimeFrame(1, TimeFrameUnit.Minute)
-        bars = market_provider.get_bars(symbols, lookback_days=2, timeframe=tf)
-        
-        # --- LIVE DATA INJECTION ---
-        # Get the absolute latest trades to append as the "current partial bar"
-        latest_trades = market_provider.get_latest_trades(symbols)
-        
-        new_rows = []
-        now_ts = pd.Timestamp.now(tz='UTC')
-        
-        for symbol, trade in latest_trades.items():
-            # Append a row with current price as close/high/low/open to influence MA instantly
-            new_rows.append({
-                "symbol": symbol,
-                "timestamp": now_ts,
-                "open": trade.price,
-                "high": trade.price,
-                "low": trade.price, 
-                "close": trade.price, 
-                "volume": 0
-            })
-        
-        if new_rows:
-            live_df = pd.DataFrame(new_rows).set_index(["symbol", "timestamp"])
-            # Concatenate and resort
-            bars = pd.concat([bars, live_df])
-            bars = bars.sort_index()
-            
-        acct = trading_client.get_account()
-        
-        # --- BUDGETING & PORTFOLIO CONTROL ---
-        # Calculate 'Strategy Budget' = Cash + Value of Holdings in Strategy
-        # This prevents the bot from seeing the whole account equity (which includes manual positions)
-        alpaca_positions = trading_client.get_all_positions()
-        
-        # 1. Calculate value of current managed positions
-        managed_equity = 0.0
-        current_positions = []
-        for p in alpaca_positions:
-            if p.symbol in symbols:
-                managed_equity += float(p.market_value)
-            
-            # Save for execution step later (keep all for now, we filter in calculate_orders)
-            current_positions.append({"symbol": p.symbol, "qty": float(p.qty)})
-            
-        # 2. Get available cash (use non_marginable_buying_power for 1x leverage safety, or strictly cash)
-        # Note: 'buying_power' can be 4x equity. We prefer using real cash + managed equity.
-        # Fallback to equity if cash is weird, but try cash.
+    async with _cycle_lock:
+        run_id = str(uuid.uuid4())
+        logger.info(f"--- Starting Cycle {run_id} (Dry Run: {dry_run}) ---")
+        db = SessionLocal()
         try:
-            available_cash = float(acct.cash) 
-        except (AttributeError, TypeError, ValueError):
-            available_cash = float(acct.non_marginable_buying_power)
+            # Market Hours Check: enforce regular entry window for live cycles
+            if not dry_run:
+                allowed, block_reason = is_within_trading_hours()
+                if not allowed:
+                    logger.info(f" Outside trading hours ({block_reason}). Skipping live cycle.")
+                    return {"run_id": run_id, "status": "market_closed", "reason": block_reason}
 
-        strategy_budget = available_cash + managed_equity
-        logger.info(f" Budgeting: Cash=${available_cash:,.2f} + Managed=${managed_equity:,.2f} = Budget=${strategy_budget:,.2f}")
-        
-        if strategy_budget < 1000:
-             logger.warning(" Budget very low. Using full equity as fallback to prevent stall.")
-             strategy_budget = float(acct.equity)
+            symbols = TRADED_SYMBOLS
+            # Switch to 1-Minute bars + Live Injection for "Sliding Window" logic
+            tf = TimeFrame(1, TimeFrameUnit.Minute)
+            bars = await asyncio.to_thread(market_provider.get_bars, symbols, 2, tf)
 
-        # Still track total equity for metrics/agent context
-        equity = float(acct.equity)
+            # --- LIVE DATA INJECTION ---
+            # Get the absolute latest trades to append as the "current partial bar"
+            latest_trades = await asyncio.to_thread(market_provider.get_latest_trades, symbols)
 
-        latest_prices = bars['close'].groupby(level=0).last().to_dict()
+            new_rows = []
+            now_ts = pd.Timestamp.now(tz='UTC')
 
-        logging_svc = LoggingService(db)
-        metrics_svc = MetricsService(db)
-        
-        # --- AGENTIC FLOW ---
-        agent = AgenticExecutor()
-        
-        vix_val = market_provider.get_vix()
+            for symbol, trade in latest_trades.items():
+                # Append a row with current price as close/high/low/open to influence MA instantly
+                new_rows.append({
+                    "symbol": symbol,
+                    "timestamp": now_ts,
+                    "open": trade.price,
+                    "high": trade.price,
+                    "low": trade.price,
+                    "close": trade.price,
+                    "volume": 0
+                })
 
-        market_context = {
-            "equity": equity,
-            "vix_close": vix_val,
-            "latest_prices": latest_prices,
-            "dry_run": dry_run,
-            "epsilon": bandit_epsilon_override if bandit_epsilon_override is not None else 0.2,
-            "risk_override": risk_override,
-        }
-        
-        agent_result = await agent.run(market_context)
-        params_used = agent_result["trade_proposal"].get("params", {"fast": 20, "slow": 60, "vol_target": 0.10})
-        analysis_text = agent_result["decision_reasoning"]
-        logger.info(f"Selected Params: {params_used}")
+            if new_rows:
+                live_df = pd.DataFrame(new_rows).set_index(["symbol", "timestamp"])
+                # Concatenate and resort
+                bars = pd.concat([bars, live_df])
+                bars = bars.sort_index()
 
-        if agent_result["risk_shield_status"] == "CRISIS":
-             logging_svc.log_decision(run_id, params_used, {}, {}, [], reasoning=analysis_text)
-             return {"run_id": run_id, "status": "halted", "reason": analysis_text}
-        
-        if agent_result["trade_proposal"]["action"] == "HOLD":
-             logging_svc.log_decision(run_id, params_used, {}, {}, [], reasoning=analysis_text)
-             return {"run_id": run_id, "status": "shield_active", "reason": analysis_text}
+            acct = await asyncio.to_thread(trading_client.get_account)
 
-        signals = compute_signal(
-            bars, 
-            fast_window=params_used['fast'], 
-            slow_window=params_used['slow'],
-            threshold=params_used.get('threshold', 0.0005)
-        )
-        current_vol = compute_volatility(bars, timeframe="1m")
-        targets = size_position(signals, current_vol, account_value=strategy_budget, vol_target=params_used['vol_target'], vix_value=vix_val)
-        
-        alpaca_positions = trading_client.get_all_positions()
-        current_positions = [{"symbol": p.symbol, "qty": float(p.qty)} for p in alpaca_positions]
-        orders_to_place = calculate_orders(current_positions, targets, latest_prices, only_allow_symbols=symbols)
+            # --- BUDGETING & PORTFOLIO CONTROL ---
+            # Calculate 'Strategy Budget' = Cash + Value of Holdings in Strategy
+            # This prevents the bot from seeing the whole account equity (which includes manual positions)
+            alpaca_positions = await asyncio.to_thread(trading_client.get_all_positions)
 
-        signals_dict = signals.groupby(level=0).last()['signal'].to_dict()
-        
-        logging_svc.log_decision(run_id, params_used, signals_dict, targets, orders_to_place, reasoning=analysis_text)
-        metrics_svc.record_daily_equity(equity)
-        
-        executed_ids = []
-        if not dry_run:
-            sl_pct = params_used.get('sl_pct', 0.02)
-            tp_pct = params_used.get('tp_pct', 0.05)
-            
-            for order in orders_to_place:
-                symbol = order["symbol"]
-                curr_price = latest_prices.get(symbol, 0.0)
-                
-                # Calculate Bracket Prices
-                if order["side"] == "buy":
-                    # ENTRY: Use Bracket Order
-                    stop_price = round(curr_price * (1 - sl_pct), 2)
-                    limit_price = round(curr_price * (1 + tp_pct), 2)
+            # 1. Calculate value of current managed positions
+            managed_equity = 0.0
+            current_positions = []
+            for p in alpaca_positions:
+                if p.symbol in symbols:
+                    managed_equity += float(p.market_value)
 
-                    req = MarketOrderRequest(
-                        symbol=symbol,
-                        qty=order["qty"],
-                        side=OrderSide.BUY,
-                        time_in_force=TimeInForce.DAY,
-                        order_class=OrderClass.BRACKET,
-                        take_profit=TakeProfitRequest(limit_price=limit_price),
-                        stop_loss=StopLossRequest(stop_price=stop_price)
-                    )
-                else:
-                    # EXIT: Use Simple Market Order (No Brackets allowed on close)
-                    req = MarketOrderRequest(
-                        symbol=symbol,
-                        qty=order["qty"],
-                        side=OrderSide.SELL,
-                        time_in_force=TimeInForce.DAY
-                    )
-                # CANCEL PENDING ORDERS FIRST
-                # This fixes 'insufficient qty available' caused by old brackets holding shares
-                try:
-                    # Robust way: Fetch & Cancel specific symbol's open orders
-                    open_orders = trading_client.get_orders(GetOrdersRequest(
-                        status=QueryOrderStatus.OPEN, 
-                        symbols=[symbol]
-                    ))
-                    for o in open_orders:
-                        trading_client.cancel_order_by_id(o.id)
-                        # Minimal pause to ensure propagation (sync client blocks anyway but good to be safe)
-                        await asyncio.sleep(0.1) 
-                except Exception as e:
-                    logger.warning(f"Failed to cancel open orders for {symbol}: {e}")
+                # Save for execution step later (filtered in calculate_orders)
+                current_positions.append({"symbol": p.symbol, "qty": float(p.qty)})
 
-                try:
-                    tx = trading_client.submit_order(req)
-                    executed_ids.append(str(tx.id))
-                    
-                    # Create precise Order record with parent ID for tracking
-                    new_order = Order(
-                        run_id=run_id,
-                        symbol=symbol,
-                        qty=order["qty"],
-                        side=order["side"],
-                        status="submitted",
-                        alpaca_id=str(tx.id)
-                    )
-                    db.add(new_order)
-                    db.commit()
-                except Exception as e:
-                    logger.error(f"Order Failed {symbol}: {e}")
-                    logging_svc.update_order_status(run_id, symbol, "failed")
-        
-        return {"run_id": run_id, "status": "success", "params": params_used, "orders_count": len(orders_to_place), "executed_ids": executed_ids}
-    finally:
-        db.close()
+            # 2. Get available cash (use non_marginable_buying_power for 1x leverage safety, or strictly cash)
+            try:
+                available_cash = float(acct.cash)
+            except (AttributeError, TypeError, ValueError):
+                available_cash = float(acct.non_marginable_buying_power)
+
+            strategy_budget = available_cash + managed_equity
+            logger.info(f" Budgeting: Cash=${available_cash:,.2f} + Managed=${managed_equity:,.2f} = Budget=${strategy_budget:,.2f}")
+
+            if strategy_budget < 1000:
+                logger.warning(" Budget very low. Using full equity as fallback to prevent stall.")
+                strategy_budget = float(acct.equity)
+
+            # Still track total equity for metrics/agent context
+            equity = float(acct.equity)
+
+            latest_prices = bars['close'].groupby(level=0).last().to_dict()
+
+            logging_svc = LoggingService(db)
+            metrics_svc = MetricsService(db)
+
+            # --- AGENTIC FLOW ---
+            agent = AgenticExecutor()
+
+            vix_val = await asyncio.to_thread(market_provider.get_vix)
+
+            market_context = {
+                "equity": equity,
+                "vix_close": vix_val,
+                "latest_prices": latest_prices,
+                "dry_run": dry_run,
+                "epsilon": bandit_epsilon_override if bandit_epsilon_override is not None else 0.0,
+                "risk_override": risk_override,
+            }
+
+            agent_result = await agent.run(market_context)
+            params_used = agent_result["trade_proposal"].get("params", {"fast": 20, "slow": 60, "vol_target": 0.10})
+            analysis_text = agent_result["decision_reasoning"]
+            logger.info(f"Selected Params: {params_used}")
+
+            if agent_result["risk_shield_status"] == "CRISIS":
+                logging_svc.log_decision(run_id, params_used, {}, {}, [], reasoning=analysis_text)
+                return {"run_id": run_id, "status": "halted", "reason": analysis_text}
+
+            if agent_result["trade_proposal"]["action"] == "HOLD":
+                logging_svc.log_decision(run_id, params_used, {}, {}, [], reasoning=analysis_text)
+                return {"run_id": run_id, "status": "shield_active", "reason": analysis_text}
+
+            signals = compute_signal(
+                bars,
+                fast_window=params_used['fast'],
+                slow_window=params_used['slow'],
+                threshold=params_used.get('threshold', 0.0005)
+            )
+            current_vol = compute_volatility(bars, timeframe="1m")
+            targets = size_position(signals, current_vol, account_value=strategy_budget, vol_target=params_used['vol_target'], vix_value=vix_val)
+
+            orders_to_place = calculate_orders(current_positions, targets, latest_prices, only_allow_symbols=symbols)
+
+            signals_dict = signals.groupby(level=0).last()['signal'].to_dict()
+
+            logging_svc.log_decision(run_id, params_used, signals_dict, targets, orders_to_place, reasoning=analysis_text)
+            metrics_svc.record_daily_equity(equity)
+
+            executed_ids = []
+            if not dry_run:
+                sl_pct = params_used.get('sl_pct', 0.02)
+                tp_pct = params_used.get('tp_pct', 0.05)
+
+                for order in orders_to_place:
+                    symbol = order["symbol"]
+                    curr_price = latest_prices.get(symbol, 0.0)
+
+                    # Calculate Bracket Prices
+                    if order["side"] == "buy":
+                        if not curr_price or curr_price <= 0:
+                            logger.error(f"Skipping buy for {symbol}: invalid latest price ({curr_price})")
+                            logging_svc.update_order_status(run_id, symbol, "failed")
+                            continue
+
+                        stop_price = round(curr_price * (1 - sl_pct), 2)
+                        limit_price = round(curr_price * (1 + tp_pct), 2)
+
+                        req = MarketOrderRequest(
+                            symbol=symbol,
+                            qty=order["qty"],
+                            side=OrderSide.BUY,
+                            time_in_force=TimeInForce.DAY,
+                            order_class=OrderClass.BRACKET,
+                            take_profit=TakeProfitRequest(limit_price=limit_price),
+                            stop_loss=StopLossRequest(stop_price=stop_price)
+                        )
+                    else:
+                        # EXIT: Use Simple Market Order (No Brackets allowed on close)
+                        req = MarketOrderRequest(
+                            symbol=symbol,
+                            qty=order["qty"],
+                            side=OrderSide.SELL,
+                            time_in_force=TimeInForce.DAY
+                        )
+
+                    # CANCEL PENDING ORDERS FIRST
+                    # Frees shares held by existing brackets before submitting the new order
+                    try:
+                        open_orders = await asyncio.to_thread(
+                            trading_client.get_orders,
+                            GetOrdersRequest(status=QueryOrderStatus.OPEN, symbols=[symbol]),
+                        )
+                        for o in open_orders:
+                            await asyncio.to_thread(trading_client.cancel_order_by_id, o.id)
+                            await asyncio.sleep(0.1)
+                    except Exception as e:
+                        logger.warning(f"Failed to cancel open orders for {symbol}: {e}")
+
+                    try:
+                        tx = await asyncio.to_thread(trading_client.submit_order, req)
+                        executed_ids.append(str(tx.id))
+                        # Update existing 'planned' order row instead of creating a duplicate
+                        updated = logging_svc.update_order_status(
+                            run_id, symbol, "submitted", alpaca_id=str(tx.id)
+                        )
+                        if updated is None:
+                            new_order = Order(
+                                run_id=run_id,
+                                symbol=symbol,
+                                qty=order["qty"],
+                                side=order["side"],
+                                status="submitted",
+                                alpaca_id=str(tx.id)
+                            )
+                            db.add(new_order)
+                            db.commit()
+                    except Exception as e:
+                        logger.error(f"Order Failed {symbol}: {e}")
+                        logging_svc.update_order_status(run_id, symbol, "failed")
+
+            return {"run_id": run_id, "status": "success", "params": params_used, "orders_count": len(orders_to_place), "executed_ids": executed_ids}
+        finally:
+            db.close()
 
 # --- API Endpoints ---
+@app.get("/health")
+def health():
+    return {"ok": True}
+
+@app.get("/auth/status")
+def auth_status():
+    return {"auth_required": _get_api_auth_token() is not None}
+
+@app.get("/auth/verify", dependencies=[Depends(require_auth)])
+def auth_verify():
+    return {"ok": True}
+
 @app.websocket("/ws/logs")
 async def websocket_endpoint(websocket: WebSocket):
     await manager.connect(websocket)
@@ -485,11 +620,11 @@ async def websocket_endpoint(websocket: WebSocket):
 class RunBotIn(BaseModel):
     dry_run: bool = True
 
-@app.post("/bot/run_once")
+@app.post("/bot/run_once", dependencies=[Depends(require_auth)])
 async def run_bot(params: RunBotIn):
     return await execute_bot_cycle(params.dry_run)
 
-@app.post("/bot/backtest")
+@app.post("/bot/backtest", dependencies=[Depends(require_auth)])
 def trigger_backtest(background_tasks: BackgroundTasks):
     logger.info("Triggering Backtest Training Session...")
     background_tasks.add_task(run_backtest, days_to_sim=1260)
@@ -510,13 +645,12 @@ def get_bandit_stats():
         bandit = EpsilonGreedyBandit(db)
         state = bandit.get_state()
         # Sort by avg_reward descending to show best strategies first
-        # state is a list of BanditState objects
         return sorted([
             {
                 "param_key": s.param_key,
                 "trials": s.trials,
-                "total_reward": round(s.total_reward, 2),
-                "avg_reward": round(s.avg_reward, 2)
+                "total_reward": round(s.total_reward, 4),
+                "avg_reward": round(s.avg_reward, 4)
             } for s in state
         ], key=lambda x: x['avg_reward'], reverse=True)
     finally:
@@ -534,7 +668,7 @@ class FeedbackIn(BaseModel):
     decision_id: int
     profit: float
 
-@app.post("/bot/feedback")
+@app.post("/bot/feedback", dependencies=[Depends(require_auth)])
 def record_feedback(feedback: FeedbackIn):
     db = SessionLocal()
     try:
@@ -549,9 +683,6 @@ def record_feedback(feedback: FeedbackIn):
     finally:
         db.close()
 
-@app.get("/health")
-def health(): return {"ok": True}
-
 @app.get("/account")
 def account():
     acct = trading_client.get_account()
@@ -562,13 +693,11 @@ def get_risk_status():
     global risk_override
     vix_val = market_provider.get_vix()
     from backend.agency.sentinel import SentinelShield
-    sentinel = SentinelShield()
-    auto_regime = sentinel.analyze_vix_regime(vix_val)
+    auto_regime = SentinelShield.classify_vix_regime(vix_val)
     active_regime = risk_override if risk_override else auto_regime
 
-    tz_ny = pytz.timezone("America/New_York")
-    now_ny = datetime.now(tz_ny)
-    time_blocked = now_ny.hour == 15 and now_ny.minute >= 40
+    hours_ok, hours_reason = is_within_trading_hours()
+    time_blocked = not hours_ok
 
     return {
         "vix": round(vix_val, 2),
@@ -576,7 +705,7 @@ def get_risk_status():
         "active_regime": active_regime,
         "override_active": risk_override is not None,
         "trading_blocked": time_blocked or active_regime == "CRISIS",
-        "block_reason": "Time cutoff (15:40 ET)" if time_blocked else ("CRISIS mode" if active_regime == "CRISIS" else None),
+        "block_reason": hours_reason if time_blocked else ("CRISIS mode" if active_regime == "CRISIS" else None),
     }
 
 @app.get("/bot/trade_history")
@@ -608,7 +737,7 @@ def get_trade_history(limit: int = 20):
 class RiskOverrideIn(BaseModel):
     mode: str | None = None  # "SAFE", "SHIELD_ACTIVE", "CRISIS", or null to clear
 
-@app.post("/bot/risk_override")
+@app.post("/bot/risk_override", dependencies=[Depends(require_auth)])
 def set_risk_override(body: RiskOverrideIn):
     global risk_override
     valid = {None, "SAFE", "SHIELD_ACTIVE", "CRISIS"}
@@ -621,7 +750,7 @@ def set_risk_override(body: RiskOverrideIn):
 class EpsilonIn(BaseModel):
     epsilon: float
 
-@app.post("/bot/bandit_epsilon")
+@app.post("/bot/bandit_epsilon", dependencies=[Depends(require_auth)])
 def set_bandit_epsilon(body: EpsilonIn):
     global bandit_epsilon_override
     if not (0.0 <= body.epsilon <= 1.0):
@@ -630,23 +759,33 @@ def set_bandit_epsilon(body: EpsilonIn):
     logger.info(f"Bandit epsilon override set to: {bandit_epsilon_override}")
     return {"epsilon": bandit_epsilon_override}
 
-@app.post("/bot/force_liquidate")
+@app.post("/bot/force_liquidate", dependencies=[Depends(require_auth)])
 def force_liquidation_endpoint():
     logger.info("MANUAL FORCE LIQUIDATION TRIGGERED")
     liquidate_all_positions()
     return {"status": "liquidation_triggered"}
 
 class MarketOrderIn(BaseModel):
-    symbol: str
-    qty: int
-    side: str
+    symbol: str = Field(min_length=1, max_length=16)
+    qty: int = Field(gt=0)
+    side: Literal["buy", "sell"]
 
-@app.post("/orders/market")
+    @field_validator("side", mode="before")
+    @classmethod
+    def _normalize_side(cls, v):
+        return v.lower() if isinstance(v, str) else v
+
+    @field_validator("symbol", mode="before")
+    @classmethod
+    def _normalize_symbol(cls, v):
+        return v.strip().upper() if isinstance(v, str) else v
+
+@app.post("/orders/market", dependencies=[Depends(require_auth)])
 def place_market_order(order_in: MarketOrderIn):
     req = MarketOrderRequest(
         symbol=order_in.symbol,
         qty=order_in.qty,
-        side=OrderSide.BUY if order_in.side.lower() == "buy" else OrderSide.SELL,
+        side=OrderSide.BUY if order_in.side == "buy" else OrderSide.SELL,
         time_in_force=TimeInForce.DAY
     )
     tx = trading_client.submit_order(req)

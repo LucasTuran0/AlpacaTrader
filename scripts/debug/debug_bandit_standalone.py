@@ -1,7 +1,6 @@
 from backend.db import Base, engine, SessionLocal
-from backend.models import BanditState, Decision
+from backend.models import BanditState
 from backend.learning import EpsilonGreedyBandit
-import sys
 
 def test_bandit():
     print("1. Creating Tables...")

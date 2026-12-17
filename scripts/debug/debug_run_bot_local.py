@@ -18,7 +18,7 @@ def debug_run():
     from backend.services.execution import calculate_orders
     from backend.services.logging import LoggingService
     from backend.services.metrics import MetricsService
-    from backend.db import SessionLocal, Base, engine
+    from backend.db import SessionLocal
     from backend.learning import EpsilonGreedyBandit
     from alpaca.trading.client import TradingClient
     
@@ -91,7 +91,7 @@ def debug_run():
         
         print("SUCCESS! Logic is sound.")
         
-    except Exception as e:
+    except Exception:
         print("\n!!! EXCEPTION CAUGHT !!!")
         import traceback
         traceback.print_exc()

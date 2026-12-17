@@ -41,4 +41,6 @@ class TestDrawdownCalculation:
         svc = MetricsService(db_session)
         metrics = svc.get_metrics()
         assert metrics["total_runs"] == 0
-        assert metrics["current_equity"] == 0
+        assert metrics["current_equity"] == 0.0
+        assert metrics["max_drawdown_pct"] == 0.0
+        assert metrics["history"] == []

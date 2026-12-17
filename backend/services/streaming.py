@@ -11,7 +11,7 @@ from dotenv import load_dotenv
 logger = logging.getLogger("StreamingService")
 
 class AlpacaStreamingService:
-    def __init__(self, data_callback, trade_callback):
+    def __init__(self, data_callback, trade_callback, market_open_check=None):
         load_dotenv()
         self._api_key = os.getenv("ALPACA_API_KEY")
         self._secret_key = os.getenv("ALPACA_API_SECRET")
@@ -27,18 +27,20 @@ class AlpacaStreamingService:
 
         self.data_callback = data_callback
         self.trade_callback = trade_callback
+        self.market_open_check = market_open_check
         self.symbols = TRADED_SYMBOLS
         self._stopping = False
 
         self.last_prices = {s: 0.0 for s in self.symbols}
-        self.last_trigger_times = {s: 0.0 for s in self.symbols}
         self.threshold = 0.001
         self.heartbeat_sec = 30
+        self.closed_sleep_sec = 60
         self.min_cooldown_sec = 10
         self.global_last_trigger = 0.0
 
         self._data_client = StockHistoricalDataClient(self._api_key, self._secret_key)
         self.trade_stream = None
+        self._poll_task: asyncio.Task | None = None
 
     # ── REST-based market data polling ────────────────────────────────────────
 
@@ -47,43 +49,60 @@ class AlpacaStreamingService:
         logger.info("Starting REST market-data polling loop...")
         backoff = 5
         while not self._stopping:
+            if self.market_open_check is not None and not self.market_open_check():
+                await asyncio.sleep(self.closed_sleep_sec)
+                continue
+
             try:
                 req = StockLatestTradeRequest(
                     symbol_or_symbols=self.symbols,
                     feed=self._data_feed,
                 )
-                latest = self._data_client.get_stock_latest_trade(req)
+                latest = await asyncio.to_thread(
+                    self._data_client.get_stock_latest_trade, req
+                )
 
-                now = asyncio.get_event_loop().time()
-                triggered = False
+                now = asyncio.get_running_loop().time()
+                biggest_move = (None, 0.0, 0.0)  # (symbol, price, move_pct)
+                seeded_any = False
 
                 for symbol in self.symbols:
                     if symbol not in latest:
                         continue
                     price = float(latest[symbol].price)
                     prev = self.last_prices.get(symbol, 0.0)
+                    self.last_prices[symbol] = price
 
                     if prev == 0.0:
-                        self.last_prices[symbol] = price
+                        seeded_any = True
                         continue
 
                     move_pct = abs(price - prev) / prev
-                    time_since_last = now - self.last_trigger_times.get(symbol, 0.0)
+                    if move_pct > biggest_move[2]:
+                        biggest_move = (symbol, price, move_pct)
 
-                    if move_pct >= self.threshold or time_since_last >= self.heartbeat_sec:
-                        if not triggered and (now - self.global_last_trigger) >= self.min_cooldown_sec:
-                            logger.info(f"PREY DETECTED: {symbol} @ {price} (Δ {move_pct:.4%})")
-                            self.last_prices[symbol] = price
-                            self.last_trigger_times[symbol] = now
-                            self.global_last_trigger = now
-                            triggered = True
-                            await self.data_callback()
-                    else:
-                        self.last_prices[symbol] = price
+                should_trigger = False
+                trigger_reason = ""
+                if biggest_move[0] is not None and biggest_move[2] >= self.threshold:
+                    should_trigger = True
+                    trigger_reason = (
+                        f"PREY DETECTED: {biggest_move[0]} @ {biggest_move[1]} "
+                        f"(Δ {biggest_move[2]:.4%})"
+                    )
+                elif not seeded_any and (now - self.global_last_trigger) >= self.heartbeat_sec:
+                    should_trigger = True
+                    trigger_reason = "HEARTBEAT: periodic market scan"
+
+                if should_trigger and (now - self.global_last_trigger) >= self.min_cooldown_sec:
+                    logger.info(trigger_reason)
+                    self.global_last_trigger = now
+                    await self.data_callback()
 
                 backoff = 5
                 await asyncio.sleep(self.heartbeat_sec)
 
+            except asyncio.CancelledError:
+                return
             except Exception as e:
                 if self._stopping:
                     return
@@ -117,6 +136,8 @@ class AlpacaStreamingService:
                 await self._close_trade_stream()
                 self.trade_stream = self._new_trade_stream()
                 await self.trade_stream._run_forever()
+            except asyncio.CancelledError:
+                return
             except Exception as e:
                 if self._stopping:
                     return
@@ -130,10 +151,14 @@ class AlpacaStreamingService:
 
     async def start(self):
         logger.info("Starting market-data polling + trade stream...")
-        asyncio.create_task(self._run_data_polling())
+        self._poll_task = asyncio.create_task(self._run_data_polling())
         await self._run_trade_stream_with_reconnect()
 
     async def stop(self):
         logger.info("Stopping streaming service...")
         self._stopping = True
+        if self._poll_task is not None and not self._poll_task.done():
+            self._poll_task.cancel()
+            await asyncio.gather(self._poll_task, return_exceptions=True)
+            self._poll_task = None
         await self._close_trade_stream()

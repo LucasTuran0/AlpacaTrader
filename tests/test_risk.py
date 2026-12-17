@@ -1,5 +1,4 @@
 import pandas as pd
-import numpy as np
 from backend.strategy.risk import size_position
 
 

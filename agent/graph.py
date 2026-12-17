@@ -1,17 +1,17 @@
-from typing import TypedDict, List
+from typing import Annotated, Sequence, TypedDict
 from langgraph.graph import StateGraph, START, END
+from langgraph.graph.message import add_messages
 from langgraph.prebuilt import ToolNode
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_core.messages import HumanMessage, BaseMessage
 from agent.mcp_client import MCPSessionManager
-import os
 from dotenv import load_dotenv
 
-load_dotenv("backend/.env")
+load_dotenv()
 
 
 class AgentState(TypedDict):
-    messages: List[BaseMessage]
+    messages: Annotated[Sequence[BaseMessage], add_messages]
 
 
 class PaperPilotAgent:

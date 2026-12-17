@@ -1,12 +1,17 @@
 from sqlalchemy import Column, Integer, String, Float, DateTime, JSON
-from datetime import datetime
+from datetime import datetime, timezone
 from backend.db import Base
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
 
 class Decision(Base):
     __tablename__ = "decisions"
 
     id = Column(Integer, primary_key=True, index=True)
-    timestamp = Column(DateTime, default=datetime.utcnow)
+    timestamp = Column(DateTime, default=_utcnow)
     run_id = Column(String, index=True)
     
     # Store key inputs/outputs as JSON for flexibility
@@ -30,7 +35,7 @@ class Order(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     run_id = Column(String, index=True)
-    timestamp = Column(DateTime, default=datetime.utcnow)
+    timestamp = Column(DateTime, default=_utcnow)
     
     symbol = Column(String)
     qty = Column(Float)
@@ -44,7 +49,7 @@ class DailyEquity(Base):
     __tablename__ = "daily_equity"
     
     id = Column(Integer, primary_key=True, index=True)
-    date = Column(DateTime, default=datetime.utcnow)
+    date = Column(DateTime, default=_utcnow)
     equity = Column(Float)
     drawdown_pct = Column(Float)
     source = Column(String, default="live", nullable=False)

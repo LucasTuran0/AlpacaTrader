@@ -7,7 +7,7 @@ from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_core.prompts import PromptTemplate
 from dotenv import load_dotenv
 
-load_dotenv("backend/.env")
+load_dotenv()
 
 class StrategyAdvisor:
     def __init__(self, db: Session):
@@ -25,9 +25,9 @@ class StrategyAdvisor:
             Decision.reward < 0
         ).order_by(Decision.timestamp.desc()).limit(20).all()
 
-        # 2. Fetch top successes
+        # 2. Fetch top successes (reward is fractional return, e.g. 0.01 = +1%)
         successes = self.db.query(Decision).filter(
-            Decision.reward > 100
+            Decision.reward > 0.01
         ).order_by(Decision.timestamp.desc()).limit(20).all()
 
         if not failures and not successes:
@@ -54,16 +54,23 @@ class StrategyAdvisor:
         Which ones are winning?
         
         Suggest exactly 3 "Strategic Adjustments". 
-        Format as JSON: {{"adjustments": [{{"param_key": "20_60_0.1", "weight_delta": -50.0, "reason": "..."}}]}}
-        - weight_delta: A negative number to discourage a bad strategy, positive to encourage a good one.
+        Format as JSON: {{"adjustments": [{{"param_key": "20_60_0.1", "weight_delta": -0.02, "reason": "..."}}]}}
+        - weight_delta: A small fractional return adjustment in [-0.05, 0.05] (negative to discourage a bad strategy, positive to encourage a good one).
         """)
 
         chain = prompt | self.llm
         response = chain.invoke({"history": json.dumps(history_summary)})
         
         try:
-            # Simple direct parse or clean if needed
-            cleaned_content = response.content.replace("```json", "").replace("```", "").strip()
+            raw_content = response.content
+            if isinstance(raw_content, list):
+                text = "".join(
+                    (part.get("text", "") if isinstance(part, dict) else str(part))
+                    for part in raw_content
+                )
+            else:
+                text = str(raw_content)
+            cleaned_content = text.replace("```json", "").replace("```", "").strip()
             advice = json.loads(cleaned_content)
             
             # 4. Apply "Virtual Feedback" to the Bandit

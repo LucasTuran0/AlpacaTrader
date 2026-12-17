@@ -23,8 +23,12 @@ class MetricsService:
         self.db.commit()
 
     def get_metrics(self):
-        # 1. Total runs
-        total_runs = self.db.query(Decision).count()
+        # 1. Total live runs (exclude backtest sim_ rows)
+        total_runs = (
+            self.db.query(Decision)
+            .filter(~Decision.run_id.like("sim_%"))
+            .count()
+        )
         
         # 2. Equity Curve — live Alpaca account data only, never backtest rows
         equity_recs = (
@@ -34,7 +38,12 @@ class MetricsService:
             .all()
         )
         if not equity_recs:
-            return {"total_runs": total_runs, "current_equity": 0, "drawdown": 0}
+            return {
+                "total_runs": total_runs,
+                "current_equity": 0.0,
+                "max_drawdown_pct": 0.0,
+                "history": [],
+            }
             
         current_equity = equity_recs[-1].equity
         
@@ -56,7 +65,7 @@ class MetricsService:
             "current_equity": current_equity,
             "max_drawdown_pct": max_drawdown * 100,
             "history": [
-                {"date": r.date.strftime("%Y-%m-%d"), "equity": round(r.equity, 2)}
+                {"date": r.date.strftime("%Y-%m-%d %H:%M"), "equity": round(r.equity, 2)}
                 for r in equity_recs
             ]
         }

@@ -1,8 +1,6 @@
 import asyncio
-import os
 from dotenv import load_dotenv
 from backend.agency.executor import AgenticExecutor
-from backend.db import SessionLocal
 
 # Mock Market Context
 mock_context = {

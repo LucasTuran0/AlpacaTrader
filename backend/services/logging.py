@@ -1,6 +1,6 @@
 from sqlalchemy.orm import Session
 from backend.models import Decision, Order
-from datetime import datetime
+from datetime import datetime, timezone
 
 class LoggingService:
     def __init__(self, db: Session):
@@ -33,7 +33,7 @@ class LoggingService:
                 qty=float(o['qty']),
                 side=o['side'],
                 status="planned", # Initial status
-                timestamp=datetime.utcnow()
+                timestamp=datetime.now(timezone.utc)
             )
             self.db.add(order_rec)
             
@@ -41,17 +41,18 @@ class LoggingService:
         return decision.id
 
     def update_order_status(self, run_id: str, symbol: str, status: str, alpaca_id: str = None):
-        # Simple lookup - in real app might use ID directly
+        # Match the planned row for this run/symbol first
         order = self.db.query(Order).filter(
             Order.run_id == run_id, 
             Order.symbol == symbol
-        ).first()
+        ).order_by(Order.id.desc()).first()
         
         if order:
             order.status = status
             if alpaca_id:
                 order.alpaca_id = alpaca_id
             self.db.commit()
+        return order
 
     def get_recent_runs(self, limit: int = 10):
         return self.db.query(Decision).order_by(Decision.timestamp.desc()).limit(limit).all()

@@ -1,4 +1,3 @@
-import asyncio
 import logging
 import os
 import sys
@@ -14,7 +13,8 @@ def get_env():
     env = os.environ.copy()
     env["ALPACA_API_KEY"] = os.getenv("ALPACA_API_KEY", "")
     env["ALPACA_SECRET_KEY"] = os.getenv("ALPACA_API_SECRET", "")
-    env["ALPACA_PAPER"] = "True"
+    paper = os.getenv("ALPACA_PAPER", "true").lower() == "true"
+    env["ALPACA_PAPER"] = "True" if paper else "False"
     return env
 
 
