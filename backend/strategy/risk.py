@@ -1,5 +1,6 @@
-import pandas as pd
 import numpy as np
+import pandas as pd
+
 
 def compute_atr(bars: pd.DataFrame, window: int = 14) -> dict[str, float]:
     """Computes latest Average True Range (ATR) per symbol from OHLC bars."""

@@ -1,5 +1,6 @@
-from backend.agency.graph import app_graph
 import logging
+
+from backend.agency.graph import app_graph
 
 logger = logging.getLogger("AgenticExecutor")
 

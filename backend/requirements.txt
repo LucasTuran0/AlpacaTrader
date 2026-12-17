@@ -18,5 +18,5 @@ pytz
 httpx
 pytest
 pytest-asyncio
-ruff
+ruff==0.17.8
 alembic

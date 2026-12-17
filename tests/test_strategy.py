@@ -1,7 +1,8 @@
-import pandas as pd
 import numpy as np
-from backend.strategy.ts_mom import compute_signal
+import pandas as pd
+
 from backend.strategy.risk import compute_volatility
+from backend.strategy.ts_mom import compute_signal
 
 
 def _make_bars(prices_by_symbol: dict, freq="1min") -> pd.DataFrame:

@@ -1,5 +1,6 @@
 import itertools
 
+
 def generate_parameter_grid():
     """
     Generates a massive grid of potential strategy parameters.

@@ -1,5 +1,5 @@
-import pandas as pd
 import numpy as np
+import pandas as pd
 
 
 def compute_rsi(closes: pd.DataFrame, window: int = 14) -> pd.DataFrame:

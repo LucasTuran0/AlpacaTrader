@@ -1,5 +1,7 @@
-import numpy as np
 import logging
+
+import numpy as np
+
 from backend.db import SessionLocal
 from backend.models import Decision
 

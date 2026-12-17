@@ -1,5 +1,6 @@
 import pandas as pd
-from backend.strategy.risk import size_position, compute_atr, compute_bracket_levels
+
+from backend.strategy.risk import compute_atr, compute_bracket_levels, size_position
 
 
 def _make_signal_vol(symbols, signal_vals, vol_vals):

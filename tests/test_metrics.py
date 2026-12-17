@@ -1,5 +1,5 @@
-from backend.services.metrics import MetricsService
 from backend.models import DailyEquity
+from backend.services.metrics import MetricsService
 
 
 class TestDrawdownCalculation:

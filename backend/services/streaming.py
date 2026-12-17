@@ -1,12 +1,14 @@
 import asyncio
 import logging
 import os
+
 from alpaca.data import StockHistoricalDataClient
 from alpaca.data.enums import DataFeed
 from alpaca.data.requests import StockLatestTradeRequest
 from alpaca.trading.stream import TradingStream
-from backend.config import TRADED_SYMBOLS
 from dotenv import load_dotenv
+
+from backend.config import TRADED_SYMBOLS
 
 logger = logging.getLogger("StreamingService")
 

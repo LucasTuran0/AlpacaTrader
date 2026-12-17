@@ -1,11 +1,11 @@
 import asyncio
+import os
+import sys
+
+import pytest
+from dotenv import load_dotenv
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
-import sys
-import os
-import pytest
-
-from dotenv import load_dotenv
 
 load_dotenv()
 

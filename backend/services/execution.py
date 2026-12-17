@@ -1,5 +1,6 @@
-from typing import List, Dict, Any
 from math import floor
+from typing import Any, Dict, List
+
 
 def calculate_orders(
     current_positions: List[Dict[str, Any]], 

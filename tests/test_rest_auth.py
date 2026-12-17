@@ -1,7 +1,8 @@
 import os
-from dotenv import load_dotenv
-from alpaca.trading.client import TradingClient
+
 import pytest
+from alpaca.trading.client import TradingClient
+from dotenv import load_dotenv
 
 pytestmark = pytest.mark.integration
 

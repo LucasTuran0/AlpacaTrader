@@ -1,49 +1,58 @@
+import asyncio
 import hmac
 import json as _json
+import logging
+import logging.handlers
 import os
 import time
 import uuid
-import logging
-import logging.handlers
-import asyncio
-from typing import List, Literal
-from datetime import datetime
-import pytz
 from contextlib import asynccontextmanager
-import pandas as pd
+from datetime import datetime
+from typing import List, Literal
 
+import pandas as pd
+import pytz
+from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
+from alpaca.trading.client import TradingClient
+from alpaca.trading.enums import OrderClass, OrderSide, QueryOrderStatus, TimeInForce
+from alpaca.trading.requests import (
+    GetOrdersRequest,
+    MarketOrderRequest,
+    StopLossRequest,
+    TakeProfitRequest,
+)
+from apscheduler.schedulers.background import BackgroundScheduler
 from dotenv import load_dotenv
 from fastapi import (
+    BackgroundTasks,
+    Depends,
     FastAPI,
+    Header,
     HTTPException,
     WebSocket,
     WebSocketDisconnect,
-    BackgroundTasks,
-    Depends,
-    Header,
 )
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, field_validator
-from apscheduler.schedulers.background import BackgroundScheduler
 
-from alpaca.trading.client import TradingClient
-from alpaca.trading.requests import MarketOrderRequest, TakeProfitRequest, StopLossRequest, GetOrdersRequest
-from alpaca.trading.enums import OrderSide, TimeInForce, OrderClass, QueryOrderStatus
-from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
-
-from backend.market_data import MarketDataProvider
-from backend.strategy.ts_mom import compute_signal
-from backend.strategy.risk import compute_volatility, compute_atr, compute_bracket_levels, size_position
+from backend.agency.executor import AgenticExecutor
+from backend.backtest import run_backtest
 from backend.config import TRADED_SYMBOLS
+from backend.db import Base, SessionLocal, engine
+from backend.learning import EpsilonGreedyBandit
+from backend.market_data import MarketDataProvider
+from backend.models import BanditState, DailyEquity, Decision, Order
 from backend.services.execution import calculate_orders
 from backend.services.logging import LoggingService
 from backend.services.metrics import MetricsService
-from backend.db import Base, engine, SessionLocal
-from backend.models import Decision, Order, DailyEquity, BanditState
-from backend.learning import EpsilonGreedyBandit
-from backend.backtest import run_backtest
 from backend.services.streaming import AlpacaStreamingService
-from backend.agency.executor import AgenticExecutor
+from backend.strategy.risk import (
+    compute_atr,
+    compute_bracket_levels,
+    compute_volatility,
+    size_position,
+)
+from backend.strategy.ts_mom import compute_signal
 
 load_dotenv()
 

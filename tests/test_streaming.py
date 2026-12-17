@@ -1,8 +1,10 @@
 import asyncio
 import logging
 import os
-from backend.services.streaming import AlpacaStreamingService
+
 import pytest
+
+from backend.services.streaming import AlpacaStreamingService
 
 pytestmark = pytest.mark.integration
 

@@ -1,16 +1,14 @@
-import sys
 import os
+import sys
 from logging.config import fileConfig
 
-from sqlalchemy import engine_from_config
-from sqlalchemy import pool
-
 from alembic import context
+from sqlalchemy import engine_from_config, pool
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
 
-from backend.db import Base, SQLALCHEMY_DATABASE_URL
 from backend import models  # noqa: F401 - ensure models are registered
+from backend.db import SQLALCHEMY_DATABASE_URL, Base
 
 config = context.config
 

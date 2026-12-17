@@ -1,6 +1,9 @@
-from sqlalchemy.orm import Session
-from backend.models import Decision, Order
 from datetime import datetime, timezone
+
+from sqlalchemy.orm import Session
+
+from backend.models import Decision, Order
+
 
 class LoggingService:
     def __init__(self, db: Session):

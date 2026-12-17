@@ -1,8 +1,9 @@
-from fastmcp import FastMCP
-import httpx
 import json
 import os
+
+import httpx
 from dotenv import load_dotenv
+from fastmcp import FastMCP
 
 load_dotenv()
 

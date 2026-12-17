@@ -1,7 +1,8 @@
 """Integration test: requires the FastAPI server running on localhost:8000."""
-import requests
 import sys
+
 import pytest
+import requests
 
 BASE_URL = "http://localhost:8000"
 

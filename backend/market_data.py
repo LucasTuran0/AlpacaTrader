@@ -1,12 +1,13 @@
+import logging
 import os
 import time
-import logging
 from datetime import datetime, timedelta
+
 import pandas as pd
 import yfinance as yf
 from alpaca.data.enums import DataFeed
-from alpaca.data.historical import StockHistoricalDataClient, NewsClient
-from alpaca.data.requests import StockBarsRequest, NewsRequest
+from alpaca.data.historical import NewsClient, StockHistoricalDataClient
+from alpaca.data.requests import NewsRequest, StockBarsRequest
 from alpaca.data.timeframe import TimeFrame
 
 logger = logging.getLogger("MarketData")

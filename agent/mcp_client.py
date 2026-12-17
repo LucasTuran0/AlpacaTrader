@@ -1,10 +1,11 @@
 import logging
 import os
 import sys
-from typing import List, Any
+from typing import Any, List
+
+from langchain_core.tools import StructuredTool
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
-from langchain_core.tools import StructuredTool
 
 logger = logging.getLogger("MCPClient")
 

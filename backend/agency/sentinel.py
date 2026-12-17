@@ -1,9 +1,11 @@
+import logging
 import os
 import time
-import logging
 from typing import List
-from langchain_google_genai import ChatGoogleGenerativeAI
+
 from langchain_core.prompts import PromptTemplate
+from langchain_google_genai import ChatGoogleGenerativeAI
+
 from backend.market_data import MarketDataProvider
 
 logger = logging.getLogger("Sentinel")
@@ -143,6 +145,7 @@ class SentinelShield:
 if __name__ == "__main__":
     # Quick test
     import asyncio
+
     from dotenv import load_dotenv
     load_dotenv()
     

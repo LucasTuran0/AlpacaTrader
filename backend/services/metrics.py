@@ -1,6 +1,8 @@
-from sqlalchemy.orm import Session
 from sqlalchemy import func
+from sqlalchemy.orm import Session
+
 from backend.models import DailyEquity, Decision
+
 
 class MetricsService:
     def __init__(self, db: Session):
