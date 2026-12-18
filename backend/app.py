@@ -886,7 +886,7 @@ async def execute_bot_cycle(dry_run: bool = False):
                 current_vol,
                 account_value=strategy_budget,
                 vol_target=params_used['vol_target'],
-                max_position_weight=0.25,
+                max_position_weight=0.16,
                 vix_value=vix_val,
             )
 
@@ -899,10 +899,19 @@ async def execute_bot_cycle(dry_run: bool = False):
                 preserve_symbols = {
                     sym for sym, row in latest_signal_rows.iterrows() if row['trend'] >= 0.0
                 }
-            # Also preserve winning positions already trailing so their GTC trailing stop manages the exit
+
+            # Protect winning/scaled-out positions from being re-bought or having trailing stops canceled
+            no_topup_symbols: set[str] = set()
             for p in alpaca_positions:
-                if p.symbol in symbols and float(p.qty) > 0 and _position_plpc(p) >= TRAILING_ACTIVATE_PCT:
-                    preserve_symbols.add(p.symbol)
+                if p.symbol in symbols and float(p.qty) > 0:
+                    is_trailing_winner = _position_plpc(p) >= TRAILING_ACTIVATE_PCT
+                    already_scaled = _has_taken_partial_profit(db, p.symbol)
+                    if is_trailing_winner or already_scaled:
+                        preserve_symbols.add(p.symbol)
+                        no_topup_symbols.add(p.symbol)
+
+            # Keep a 5% cash buffer so sequential entries across hours never drift onto margin
+            spendable_cash = max(0.0, available_cash - equity * 0.05)
 
             orders_to_place = calculate_orders(
                 current_positions,
@@ -915,6 +924,8 @@ async def execute_bot_cycle(dry_run: bool = False):
                 symbol_scores=strength_scores,
                 symbol_sectors=SYMBOL_SECTORS,
                 max_per_sector=MAX_POSITIONS_PER_SECTOR,
+                no_topup_symbols=no_topup_symbols,
+                available_cash=spendable_cash,
             )
 
             logging_svc.log_decision(run_id, params_used, signals_dict, targets, orders_to_place, reasoning=analysis_text)

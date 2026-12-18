@@ -39,7 +39,7 @@ Frontend (React + Vite)         Backend (FastAPI)              External
 - **Portfolio Risk & Profit Guardrails**:
   - **Daily profit lock (`+2.0%`)**: When intraday account equity reaches `DAILY_PROFIT_TARGET_PCT` (default `+2.0%`), winning positions tighten to a `0.3%` trailing stop and new entries pause until the next session.
   - **Daily loss circuit breaker (`-2.5%`)**: Automatically halts new entries if intraday drawdown exceeds `MAX_DAILY_LOSS_PCT` (default `-2.5%`).
-  - **Position caps**: Max `25%` weight per symbol, `95%` gross leverage cap, max 6 concurrent positions, and max 2 positions per sector.
+  - **Position caps**: Max `16%` weight per symbol (`6 × 16% = 96%`), strict cash-only buy cap (5% cash buffer, no margin borrowing), max 6 concurrent positions, and max 2 positions per sector.
   - **Smart EOD protocol (3:53 PM ET)**: Cuts flat or losing positions before the close to limit overnight gap risk, while keeping winning positions overnight protected by GTC trailing stops.
 - **Adaptive Parameters**: A multi-armed bandit stores per-arm stats and updates them from **realized** trade returns (fractional PnL) when exits fill. By default, live trading uses `epsilon = 0.0` (exploiting the best historical arm via `get_best_arm`). If you set `/bot/bandit_epsilon` above `0.0`, live trading switches to epsilon-greedy exploration (`choose_arm`).
 - **Public Read-Only Demo + Admin Auth**: Set `API_AUTH_TOKEN` in production to keep the dashboard publicly viewable (equity, downsampled equity curve, trade history, risk status, live logs) while locking all mutating `POST` actions behind a bearer token and an inline **Admin Unlock** button in the Controls card. When unset locally, all controls are unlocked by default.

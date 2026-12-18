@@ -144,3 +144,39 @@ class TestCalculateOrders:
         )
         # META blocked by max_per_sector=2 in tech; XLF gets the 3rd slot
         assert selected == {"AAPL", "MSFT", "XLF"}
+
+    def test_no_topup_prevents_rebuying_scaled_out_winner(self):
+        # MSFT scaled down from 56 -> 28 shares ($12.6k), still bullish with $25k target
+        positions = [{"symbol": "MSFT", "qty": 28.0}]
+        targets = {"MSFT": 25000.0}
+        prices = {"MSFT": 450.0}
+        orders = calculate_orders(
+            positions,
+            targets,
+            prices,
+            rebalance_band_pct=0.15,
+            no_topup_symbols={"MSFT"},
+        )
+        assert orders == []
+
+    def test_available_cash_cap_prevents_margin_borrowing(self):
+        # Zero cash left -> must not place new buys even when slots are open
+        orders = calculate_orders(
+            current_positions=[],
+            target_values={"NVDA": 16000.0, "AAPL": 16000.0},
+            current_prices={"NVDA": 100.0, "AAPL": 200.0},
+            available_cash=10000.0,
+            min_notional=250.0,
+        )
+        total_cost = sum(o["qty"] * (100.0 if o["symbol"] == "NVDA" else 200.0) for o in orders)
+        assert total_cost <= 10000.0
+        assert total_cost > 0
+
+        # Negative / zero cash -> zero buy orders
+        no_cash_orders = calculate_orders(
+            current_positions=[],
+            target_values={"NVDA": 16000.0},
+            current_prices={"NVDA": 100.0},
+            available_cash=0.0,
+        )
+        assert no_cash_orders == []

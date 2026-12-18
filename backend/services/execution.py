@@ -50,12 +50,16 @@ def calculate_orders(
     symbol_scores: dict[str, float] | None = None,
     symbol_sectors: dict[str, str] | None = None,
     max_per_sector: int | None = None,
+    no_topup_symbols: set[str] | None = None,
+    available_cash: float | None = None,
 ) -> List[Dict[str, Any]]:
     """
     Generates orders to move from current positions to target values.
     Enforces a maximum number of concurrent managed positions, optional
     cross-sectional strength ranking, per-sector diversification caps,
-    rebalance drift deadband, minimum order notional, and hysteresis hold set.
+    rebalance drift deadband, minimum order notional, hysteresis hold set,
+    no-topup protection for trailing/scaled-out winners, and a hard cash cap
+    to prevent unintended margin usage.
     """
     new_buy_orders = []
     topup_buy_orders = []
@@ -65,6 +69,7 @@ def calculate_orders(
     current_qtys = {p['symbol']: float(p['qty']) for p in current_positions}
     allowed_set = set(only_allow_symbols) if only_allow_symbols is not None else None
     preserve = preserve_symbols or set()
+    no_topup = no_topup_symbols or set()
     scores = symbol_scores or {}
 
     all_symbols = set(current_qtys.keys()) | set(target_values.keys())
@@ -99,6 +104,12 @@ def calculate_orders(
             continue
 
         side = "buy" if diff_qty > 0 else "sell"
+
+        # Never top up or re-buy shares on a winner that already took partial profit
+        # or is actively protected by a trailing stop.
+        if side == "buy" and curr_qty > 0 and symbol in no_topup:
+            continue
+
         is_full_exit = side == "sell" and target_qty == 0 and curr_qty > 0
         if is_full_exit:
             full_exit_symbols.add(symbol)
@@ -159,6 +170,28 @@ def calculate_orders(
         selected_new_buys.append(o)
 
     buy_orders = topup_buy_orders + selected_new_buys
+
+    # Enforce hard cash-only cap (prevent drifting onto negative-cash margin)
+    if available_cash is not None:
+        sell_proceeds = sum(
+            o["qty"] * current_prices.get(o["symbol"], 0.0) for o in sell_orders
+        )
+        remaining_cash = max(0.0, available_cash + sell_proceeds)
+        funded_buys = []
+        for o in buy_orders:
+            px = current_prices.get(o["symbol"], 0.0)
+            if px <= 0 or remaining_cash <= 0:
+                continue
+            max_affordable = floor(remaining_cash / px)
+            qty = min(int(o["qty"]), max_affordable)
+            if qty <= 0:
+                continue
+            if min_notional > 0.0 and (qty * px) < min_notional:
+                continue
+            o["qty"] = qty
+            remaining_cash -= qty * px
+            funded_buys.append(o)
+        buy_orders = funded_buys
 
     # Strip internal sort keys before returning
     for o in buy_orders:

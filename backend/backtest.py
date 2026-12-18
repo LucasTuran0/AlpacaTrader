@@ -264,7 +264,7 @@ def run_5m_strategy_backtest(
     threshold: float = 0.0025,
     max_positions: int = 6,
     max_per_sector: int | None = 2,
-    max_position_weight: float = 0.25,
+    max_position_weight: float = 0.16,
     use_spy_regime: bool = True,
     use_smart_eod: bool = True,
     use_partial_tp: bool = True,
